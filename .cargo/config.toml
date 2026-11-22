@@ -1,0 +1,3 @@
+[env]
+# Embedded SurrealDB v4 requires >2 MiB thread stack in unoptimized debug/test builds.
+RUST_MIN_STACK = "10485760"

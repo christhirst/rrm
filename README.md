@@ -2,7 +2,7 @@
 
 `rrm` is a multi-tenant authorization microservice built in Rust with:
 - **[Cedar Policy](https://www.cedarpolicy.com/) (`cedar-policy` v4.14)**: Fast, expressive RBAC and ABAC policy evaluation.
-- **[SurrealDB](https://surrealdb.com/) (`surrealdb` v3.2)**: Multi-tenant entity and policy datastore for **Spaces**, **Policies**, **Users**, and generic **Cedar Entities**.
+- **[SurrealDB](https://surrealdb.com/) (`surrealdb` v4.0)**: Multi-tenant entity and policy datastore for **Spaces**, **Policies**, **Users**, and generic **Cedar Entities**.
 - **[Tonic gRPC](https://github.com/hyperium/tonic) (`tonic` v0.14)**: Strongly-typed gRPC services (`AdminService`, `PolicyService`, `EntityService`, `AuthorizationService`).
 - **[`config-rs`](https://crates.io/crates/config) (`config` v0.15)**: Layered configuration in `config/default.toml` with environment variable overrides.
 
