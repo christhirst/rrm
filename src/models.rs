@@ -45,3 +45,10 @@ pub struct StoredEntity {
     pub attributes_json: String,
     pub updated_at: String,
 }
+
+#[derive(Debug, Clone, Default)]
+pub struct SpaceSnapshot {
+    pub policies: Vec<StoredPolicy>,
+    pub users: Vec<StoredUser>,
+    pub entities: Vec<StoredEntity>,
+}
