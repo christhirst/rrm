@@ -1,7 +1,6 @@
 pub mod auth;
 pub mod authzen;
-pub mod authzen_grpc;
-pub mod cedar_engine;
+pub mod cedar;
 pub mod config;
 pub mod error;
 pub mod grpc;

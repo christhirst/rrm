@@ -5,13 +5,13 @@ use tokio::net::TcpListener;
 use tonic::transport::{Channel, Server};
 
 use rrm::auth::OAuthValidator;
-use rrm::authzen_grpc::AuthzenGrpcService;
 use rrm::authzen_pb::{
     AccessEvaluationBatchRequest, EvaluationItem, EvaluationRequest,
     authorization_service_client::AuthorizationServiceClient,
     authorization_service_server::AuthorizationServiceServer,
 };
 use rrm::config::{OAuthConfig, SurrealDbConfig};
+use rrm::grpc::{AuthzenGrpcService, json_to_prost_struct};
 use rrm::http::{HttpAppState, create_http_router};
 use rrm::store::Store;
 
@@ -531,7 +531,7 @@ async fn test_authzen_grpc_service() {
         resource: Some(rrm::authzen_pb::Resource {
             r#type: "Document".to_string(),
             id: "doc-1".to_string(),
-            properties: Some(rrm::authzen_grpc::json_to_prost_struct(&json!({
+            properties: Some(json_to_prost_struct(&json!({
                 "classification": "public"
             }))),
         }),
@@ -577,7 +577,7 @@ async fn test_authzen_grpc_service() {
                 resource: Some(rrm::authzen_pb::Resource {
                     r#type: "Document".to_string(),
                     id: "doc-1".to_string(),
-                    properties: Some(rrm::authzen_grpc::json_to_prost_struct(&json!({
+                    properties: Some(json_to_prost_struct(&json!({
                         "classification": "public"
                     }))),
                 }),
@@ -593,7 +593,7 @@ async fn test_authzen_grpc_service() {
                 resource: Some(rrm::authzen_pb::Resource {
                     r#type: "Document".to_string(),
                     id: "doc-2".to_string(),
-                    properties: Some(rrm::authzen_grpc::json_to_prost_struct(&json!({
+                    properties: Some(json_to_prost_struct(&json!({
                         "classification": "top-secret"
                     }))),
                 }),

@@ -16,9 +16,15 @@ space_claim = "space_id"
 
 
 [surrealdb]
+# Supported SurrealDB 4+ endpoints:
+# - "memory" or "mem://" (embedded in-memory)
+# - "surrealkv://path/to/db" (embedded persistent SurrealKV)
+# - "ws://host:8000" / "wss://host:8000" (remote WebSocket)
+# - "http://host:8000" / "https://host:8000" (remote HTTP)
+# - "grpc://host:8000" / "grpcs://host:8000" (remote gRPC)
 endpoint = "memory"
 namespace = "rrm"
 database = "authz"
-# Optional credentials when connecting to a remote SurrealDB instance (ws:// or http://)
+# Optional root credentials when connecting to a remote SurrealDB instance
 # username = "root"
 # password = "root"

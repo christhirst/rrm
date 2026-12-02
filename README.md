@@ -2,9 +2,28 @@
 
 `rrm` is a multi-tenant authorization microservice built in Rust with:
 - **[Cedar Policy](https://www.cedarpolicy.com/) (`cedar-policy` v4.14)**: Fast, expressive RBAC and ABAC policy evaluation.
-- **[SurrealDB](https://surrealdb.com/) (`surrealdb` v4.0)**: Multi-tenant entity and policy datastore for **Spaces**, **Policies**, **Users**, and generic **Cedar Entities**.
-- **[Tonic gRPC](https://github.com/hyperium/tonic) (`tonic` v0.14)**: Strongly-typed gRPC services (`AdminService`, `PolicyService`, `EntityService`, `AuthorizationService`).
+- **[SurrealDB](https://surrealdb.com/) (`surrealdb` v4.0.2)**: Multi-tenant entity and policy datastore for **Spaces**, **Policies**, **Users**, and generic **Cedar Entities** supporting embedded (`memory`, `surrealkv://`) and remote (`ws://`, `http://`, `grpc://`) engines.
+- **[Tonic gRPC](https://github.com/hyperium/tonic) (`tonic` v0.14)**: Strongly-typed gRPC services (`AdminService`, `PolicyService`, `EntityService`, `AuthorizationService`, and `authzen.authorization.v1.AuthorizationService`).
 - **[`config-rs`](https://crates.io/crates/config) (`config` v0.15)**: Layered configuration in `config/default.toml` with environment variable overrides.
+
+---
+
+## Project Structure
+
+```text
+src/
+├── main.rs            # Binary entrypoint, 10 MiB Tokio stack, coordinated graceful shutdown
+├── lib.rs             # Crate modules and generated protobuf definitions
+├── config.rs          # Layered TOML + RRM_* environment configuration
+├── error.rs           # AppError and SurrealDB / gRPC / HTTP error mappings
+├── models.rs          # Domain records and SpaceSnapshot
+├── auth/              # gRPC metadata checks & OAuth/OIDC JWT validation
+├── store/             # SurrealDB 4+ store (spaces, policies, users, entities, health/shutdown)
+├── cedar/             # Cedar policy parsing, entity graph construction & evaluation
+├── authzen/           # OpenID AuthZEN 1.0 DTOs and batch/single evaluator
+├── grpc/              # RRM & AuthZEN Tonic gRPC service implementations
+└── http/              # Axum HTTP router, auth middleware & AuthZEN handlers
+```
 
 ---
 
@@ -42,15 +61,23 @@ Default [`config/default.toml`](file:///home/c/workspace/rrm/config/default.toml
 ```toml
 [server]
 listen_addr = "0.0.0.0:50051"
+http_listen_addr = "0.0.0.0:8080"
 
 [auth]
 admin_token = "admin-secret-token"
+
+[auth.oauth]
+enabled = false
+issuer = ""
+jwks_url = ""
+audience = ""
+space_claim = "space_id"
 
 [surrealdb]
 endpoint = "memory"
 namespace = "rrm"
 database = "authz"
-# Optional credentials when connecting to a remote SurrealDB instance (ws:// or http://)
+# Optional root credentials when connecting to a remote SurrealDB instance
 # username = "root"
 # password = "root"
 ```
@@ -59,8 +86,10 @@ database = "authz"
 | Environment Variable | Config Key | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `RRM_SERVER__LISTEN_ADDR` | `server.listen_addr` | `0.0.0.0:50051` | Socket address the gRPC server binds to |
+| `RRM_SERVER__HTTP_LISTEN_ADDR` | `server.http_listen_addr` | `0.0.0.0:8080` | Socket address the AuthZEN HTTP server binds to |
 | `RRM_AUTH__ADMIN_TOKEN` | `auth.admin_token` | `admin-secret-token` | Secret token required in `x-admin-token` header for `AdminService` |
-| `RRM_SURREALDB__ENDPOINT` | `surrealdb.endpoint` | `memory` | SurrealDB connection (`memory`, `ws://host:8000`, `http://host:8000`) |
+| `RRM_AUTH__OAUTH__ENABLED` | `auth.oauth.enabled` | `false` | Enable OAuth 2.0 / OIDC JWT authentication on HTTP AuthZEN endpoints |
+| `RRM_SURREALDB__ENDPOINT` | `surrealdb.endpoint` | `memory` | SurrealDB connection (`memory`, `surrealkv://path/to/db`, `ws://host:8000`, `http://host:8000`, `grpc://host:8000`) |
 | `RRM_SURREALDB__NAMESPACE` | `surrealdb.namespace` | `rrm` | SurrealDB namespace |
 | `RRM_SURREALDB__DATABASE` | `surrealdb.database` | `authz` | SurrealDB database name |
 | `RRM_SURREALDB__USERNAME` | `surrealdb.username` | *(unset)* | Optional root username for remote SurrealDB |

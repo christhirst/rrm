@@ -17,10 +17,10 @@ use crate::models::SpaceSnapshot;
 pub use policies::PolicyUpsert;
 pub use spaces::validate_space_id;
 
-pub(super) const SPACES: &str = "spaces";
-pub(super) const POLICIES: &str = "policies";
-pub(super) const USERS: &str = "users";
-pub(super) const ENTITIES: &str = "entities";
+const SPACES: &str = "spaces";
+const POLICIES: &str = "policies";
+const USERS: &str = "users";
+const ENTITIES: &str = "entities";
 
 const SCHEMA_DDL: &str = "\
     DEFINE TABLE IF NOT EXISTS spaces; \
@@ -33,10 +33,10 @@ const SCHEMA_DDL: &str = "\
 
 #[derive(Debug, Clone)]
 pub struct Store {
-    pub(super) db: Surreal<Any>,
+    db: Surreal<Any>,
 }
 
-pub(super) fn require_non_empty(field: &str, value: &str) -> Result<(), AppError> {
+fn require_non_empty(field: &str, value: &str) -> Result<(), AppError> {
     if value.trim().is_empty() {
         Err(AppError::invalid(format!("{field} cannot be empty")))
     } else {
@@ -45,7 +45,7 @@ pub(super) fn require_non_empty(field: &str, value: &str) -> Result<(), AppError
 }
 
 /// Empty attribute strings are stored as an empty JSON object.
-pub(super) fn normalize_attrs(attributes_json: &str) -> String {
+fn normalize_attrs(attributes_json: &str) -> String {
     if attributes_json.trim().is_empty() {
         "{}".to_string()
     } else {
@@ -53,7 +53,7 @@ pub(super) fn normalize_attrs(attributes_json: &str) -> String {
     }
 }
 
-pub(super) fn now_timestamp() -> String {
+fn now_timestamp() -> String {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -63,7 +63,7 @@ pub(super) fn now_timestamp() -> String {
 /// Builds a composite record id (`table:[part, ...]`). Array keys are unambiguous,
 /// unlike string concatenation with a separator that may appear in the parts
 /// (e.g. namespaced Cedar entity types like `App::Document`).
-pub(super) fn record_id(table: &str, parts: &[&str]) -> RecordId {
+fn record_id(table: &str, parts: &[&str]) -> RecordId {
     let key: Array = parts.iter().map(|p| (*p).to_owned()).collect();
     RecordId::new(table, key)
 }
@@ -132,7 +132,7 @@ impl Store {
     }
 
     /// Upserts `record` under `id`, returning the stored version.
-    pub(super) async fn put<T>(&self, id: RecordId, record: T) -> Result<T, AppError>
+    async fn put<T>(&self, id: RecordId, record: T) -> Result<T, AppError>
     where
         T: SurrealValue,
     {
@@ -141,7 +141,7 @@ impl Store {
     }
 
     /// Deletes the record at `id`, returning whether it existed.
-    pub(super) async fn remove<T>(&self, id: RecordId) -> Result<bool, AppError>
+    async fn remove<T>(&self, id: RecordId) -> Result<bool, AppError>
     where
         T: SurrealValue,
     {
@@ -150,11 +150,7 @@ impl Store {
     }
 
     /// Runs a single `SELECT` scoped to a space and returns its rows.
-    pub(super) async fn select_in_space<T>(
-        &self,
-        sql: &str,
-        space_id: &str,
-    ) -> Result<Vec<T>, AppError>
+    async fn select_in_space<T>(&self, sql: &str, space_id: &str) -> Result<Vec<T>, AppError>
     where
         T: SurrealValue,
     {

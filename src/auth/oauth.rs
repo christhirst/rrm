@@ -4,22 +4,10 @@ use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, JwkSet};
 use jsonwebtoken::{Algorithm, DecodingKey, Header, Validation, decode, decode_header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
-use tonic::metadata::MetadataMap;
 
 use crate::config::OAuthConfig;
 use crate::error::AppError;
-use crate::models::SpaceRecord;
-use crate::store::Store;
-
-pub const ADMIN_TOKEN_HEADER: &str = "x-admin-token";
-pub const SPACE_TOKEN_HEADER: &str = "x-space-token";
-pub const SPACE_ID_HEADER: &str = "x-space-id";
-pub const AUTHORIZATION_HEADER: &str = "authorization";
-
-/// Prefix of native RRM space API tokens (`rrm_sp_<space_id>_<uuid>`).
-pub const NATIVE_TOKEN_PREFIX: &str = "rrm_sp_";
 
 const HMAC_ALGORITHMS: &[Algorithm] = &[Algorithm::HS256, Algorithm::HS384, Algorithm::HS512];
 const RSA_ALGORITHMS: &[Algorithm] = &[
@@ -32,46 +20,6 @@ const RSA_ALGORITHMS: &[Algorithm] = &[
 ];
 const EC_ALGORITHMS: &[Algorithm] = &[Algorithm::ES256, Algorithm::ES384];
 const ED_ALGORITHMS: &[Algorithm] = &[Algorithm::EdDSA];
-
-/// Strips an optional (case-insensitive) `Bearer ` scheme prefix and surrounding whitespace.
-pub fn extract_bearer_or_raw(value: &str) -> &str {
-    let value = value.trim();
-    match value.split_at_checked(7) {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer ") => rest.trim(),
-        _ => value,
-    }
-}
-
-/// Returns the first non-empty bearer/raw token found under `headers`, in order.
-///
-/// `lookup` abstracts over tonic `MetadataMap` and axum `HeaderMap`.
-pub fn first_token<'a>(
-    lookup: impl Fn(&str) -> Option<&'a str>,
-    headers: &[&str],
-) -> Option<&'a str> {
-    headers
-        .iter()
-        .find_map(|name| lookup(name))
-        .map(extract_bearer_or_raw)
-}
-
-/// Returns an ASCII metadata value as `&str`, if present and valid.
-pub fn metadata_str<'a>(metadata: &'a MetadataMap, key: &str) -> Option<&'a str> {
-    metadata.get(key).and_then(|v| v.to_str().ok())
-}
-
-/// Compares two secrets in constant time (with respect to their contents).
-/// Empty candidates never match.
-pub fn tokens_match(candidate: &str, expected: &str) -> bool {
-    !candidate.is_empty() && bool::from(candidate.as_bytes().ct_eq(expected.as_bytes()))
-}
-
-/// Extracts `space_id` from a native RRM API token (`rrm_sp_<space_id>_<uuid>`).
-pub fn extract_space_id_from_native_token(token: &str) -> Option<&str> {
-    let rest = token.strip_prefix(NATIVE_TOKEN_PREFIX)?;
-    let (space_id, _) = rest.rsplit_once('_')?;
-    (!space_id.is_empty()).then_some(space_id)
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthClaims {
@@ -228,100 +176,4 @@ fn jwk_decoding_key(jwk: &Jwk) -> Result<(DecodingKey, &'static [Algorithm]), Ap
     let key = DecodingKey::from_jwk(jwk)
         .map_err(|e| AppError::internal(format!("Failed to parse JWK: {e}")))?;
     Ok((key, algorithms))
-}
-
-/// Verifies that the caller supplied a valid RRM Platform Admin token via
-/// `x-admin-token` (or `authorization: Bearer <admin_token>`).
-pub fn verify_admin(metadata: &MetadataMap, expected_admin_token: &str) -> Result<(), AppError> {
-    let candidate = first_token(
-        |k| metadata_str(metadata, k),
-        &[ADMIN_TOKEN_HEADER, AUTHORIZATION_HEADER],
-    );
-
-    match candidate {
-        Some(token) if tokens_match(token, expected_admin_token) => Ok(()),
-        Some(_) => Err(AppError::permission_denied("Invalid admin token")),
-        None => Err(AppError::unauthenticated(
-            "Missing 'x-admin-token' metadata header",
-        )),
-    }
-}
-
-/// Verifies that the requested space exists and that the caller supplied a valid
-/// space API token (`x-space-token` or `authorization: Bearer <space_token>`) for
-/// that space, or the platform `x-admin-token`.
-pub async fn verify_space_access(
-    metadata: &MetadataMap,
-    store: &Store,
-    expected_admin_token: &str,
-    space_id: &str,
-) -> Result<SpaceRecord, AppError> {
-    if space_id.trim().is_empty() {
-        return Err(AppError::invalid("space_id cannot be empty"));
-    }
-
-    let space = store.get_space(space_id).await?;
-
-    // Check if authenticated as platform admin via x-admin-token
-    if first_token(|k| metadata_str(metadata, k), &[ADMIN_TOKEN_HEADER])
-        .is_some_and(|token| tokens_match(token, expected_admin_token))
-    {
-        return Ok(space);
-    }
-
-    // Check x-space-token or authorization header
-    let candidate = first_token(
-        |k| metadata_str(metadata, k),
-        &[SPACE_TOKEN_HEADER, AUTHORIZATION_HEADER],
-    );
-
-    match candidate {
-        Some(token) if tokens_match(token, &space.api_token) => Ok(space),
-        Some(_) => Err(AppError::permission_denied(format!(
-            "Invalid token for space '{space_id}'"
-        ))),
-        None => Err(AppError::unauthenticated(
-            "Missing 'x-space-token' or 'authorization' metadata header",
-        )),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_bearer_or_raw_handles_scheme_case_and_whitespace() {
-        assert_eq!(extract_bearer_or_raw("Bearer abc"), "abc");
-        assert_eq!(extract_bearer_or_raw("bearer abc"), "abc");
-        assert_eq!(extract_bearer_or_raw("BEARER  abc "), "abc");
-        assert_eq!(extract_bearer_or_raw(" raw-token "), "raw-token");
-        assert_eq!(extract_bearer_or_raw("short"), "short");
-    }
-
-    #[test]
-    fn extract_space_id_from_native_token_parses_underscored_ids() {
-        assert_eq!(
-            extract_space_id_from_native_token("rrm_sp_billing_0123abcd"),
-            Some("billing")
-        );
-        assert_eq!(
-            extract_space_id_from_native_token("rrm_sp_my_space_0123abcd"),
-            Some("my_space")
-        );
-        assert_eq!(extract_space_id_from_native_token("rrm_sp__0123abcd"), None);
-        assert_eq!(
-            extract_space_id_from_native_token("rrm_sp_nounderscore"),
-            None
-        );
-        assert_eq!(extract_space_id_from_native_token("other_token"), None);
-    }
-
-    #[test]
-    fn tokens_match_rejects_empty_and_mismatched_tokens() {
-        assert!(tokens_match("secret", "secret"));
-        assert!(!tokens_match("secret", "secreT"));
-        assert!(!tokens_match("secret", "secret-longer"));
-        assert!(!tokens_match("", ""));
-    }
 }
