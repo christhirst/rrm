@@ -1,10 +1,12 @@
 use axum::http::StatusCode;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use jsonwebtoken::{EncodingKey, Header, encode};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tonic::transport::{Channel, Server};
 
-use rrm::auth::OAuthValidator;
+use rrm::auth::{AdminCredentials, OAuthValidator};
 use rrm::authzen_pb::{
     AccessEvaluationBatchRequest, EvaluationItem, EvaluationRequest,
     authorization_service_client::AuthorizationServiceClient,
@@ -15,7 +17,9 @@ use rrm::grpc::{AuthzenGrpcService, json_to_prost_struct};
 use rrm::http::{HttpAppState, create_http_router};
 use rrm::store::Store;
 
-const TEST_ADMIN_TOKEN: &str = "test-admin-secret-token";
+const TEST_ADMIN_USER: &str = "admin";
+const TEST_ADMIN_PASS: &str = "test-admin-secret-pass";
+const TEST_JWT_SECRET: &str = "my-super-secret-jwt-key-for-testing-12345";
 
 #[allow(dead_code)]
 struct TestContext {
@@ -23,7 +27,30 @@ struct TestContext {
     grpc_channel: Channel,
     store: Store,
     space_id: String,
-    api_token: String,
+}
+
+fn admin_basic_header() -> String {
+    let encoded = BASE64_STANDARD.encode(format!("{TEST_ADMIN_USER}:{TEST_ADMIN_PASS}"));
+    format!("Basic {encoded}")
+}
+
+fn mint_jwt(claims: &serde_json::Value) -> String {
+    encode(
+        &Header::default(),
+        claims,
+        &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+    )
+    .expect("jwt encode should succeed")
+}
+
+fn test_oauth_config() -> OAuthConfig {
+    OAuthConfig {
+        enabled: true,
+        issuer: Some("https://idp.example.com".to_string()),
+        audience: Some("rrm-service".to_string()),
+        secret_or_public_key: Some(TEST_JWT_SECRET.to_string()),
+        ..OAuthConfig::default()
+    }
 }
 
 async fn setup_test_server(oauth_config: OAuthConfig) -> TestContext {
@@ -39,7 +66,7 @@ async fn setup_test_server(oauth_config: OAuthConfig) -> TestContext {
 
     // 1. Create a space
     let space_id = "test-space".to_string();
-    let space = store
+    store
         .create_space(&space_id, "Test Space", "Space for AuthZEN testing")
         .await
         .expect("space creation should succeed");
@@ -79,6 +106,9 @@ async fn setup_test_server(oauth_config: OAuthConfig) -> TestContext {
         .await
         .expect("policy creation should succeed");
 
+    let admin = AdminCredentials::new(TEST_ADMIN_USER, TEST_ADMIN_PASS);
+    let oauth_validator = OAuthValidator::new(oauth_config);
+
     // 3. Start HTTP Server on ephemeral port
     let http_listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -86,11 +116,10 @@ async fn setup_test_server(oauth_config: OAuthConfig) -> TestContext {
     let http_addr = http_listener.local_addr().expect("http local addr");
     let http_base_url = format!("http://{http_addr}");
 
-    let oauth_validator = OAuthValidator::new(oauth_config);
     let http_state = HttpAppState {
         store: store.clone(),
-        admin_token: TEST_ADMIN_TOKEN.into(),
-        oauth_validator,
+        admin: admin.clone(),
+        oauth_validator: oauth_validator.clone(),
         default_base_url: http_base_url.clone(),
     };
     let http_router = create_http_router(http_state);
@@ -107,7 +136,7 @@ async fn setup_test_server(oauth_config: OAuthConfig) -> TestContext {
         .expect("bind grpc ephemeral port");
     let grpc_addr = grpc_listener.local_addr().expect("grpc local addr");
 
-    let authzen_grpc = AuthzenGrpcService::new(store.clone(), TEST_ADMIN_TOKEN);
+    let authzen_grpc = AuthzenGrpcService::new(store.clone(), admin, oauth_validator);
     tokio::spawn(async move {
         Server::builder()
             .add_service(AuthorizationServiceServer::new(authzen_grpc))
@@ -127,7 +156,6 @@ async fn setup_test_server(oauth_config: OAuthConfig) -> TestContext {
         grpc_channel,
         store,
         space_id,
-        api_token: space.api_token,
     }
 }
 
@@ -148,7 +176,6 @@ async fn test_authzen_discovery_endpoint() {
 
     let status = resp.status();
     let text = resp.text().await.expect("text");
-    println!("Status: {status}, Body: {text}");
     assert_eq!(status, StatusCode::OK);
     let body: serde_json::Value = serde_json::from_str(&text).expect("json body");
     assert!(body["policy_decision_point"].is_string());
@@ -190,8 +217,12 @@ async fn test_authzen_discovery_endpoint() {
 async fn test_authzen_single_evaluation_permit_and_deny() {
     let ctx = setup_test_server(OAuthConfig::default()).await;
     let client = reqwest::Client::new();
+    let eval_url = format!(
+        "{}/spaces/{}/access/v1/evaluation",
+        ctx.http_base_url, ctx.space_id
+    );
 
-    // 1. Allowed request (read standard document)
+    // 1. Allowed request (read standard document) via Admin Basic Auth
     let permit_payload = json!({
         "subject": {
             "type": "User",
@@ -210,18 +241,15 @@ async fn test_authzen_single_evaluation_permit_and_deny() {
     });
 
     let resp = client
-        .post(format!("{}/access/v1/evaluation", ctx.http_base_url))
-        .header("Authorization", format!("Bearer {}", ctx.api_token))
+        .post(&eval_url)
+        .header("Authorization", admin_basic_header())
         .json(&permit_payload)
         .send()
         .await
         .expect("evaluation request should succeed");
 
-    let status = resp.status();
-    let text = resp.text().await.expect("text");
-    println!("Status: {status}, Body: {text}");
-    assert_eq!(status, StatusCode::OK);
-    let body: serde_json::Value = serde_json::from_str(&text).expect("json body");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.expect("json body");
     assert_eq!(body["decision"], true, "Should allow public read");
     assert!(body["context"].is_object());
 
@@ -244,8 +272,8 @@ async fn test_authzen_single_evaluation_permit_and_deny() {
     });
 
     let deny_resp = client
-        .post(format!("{}/access/v1/evaluation", ctx.http_base_url))
-        .header("Authorization", format!("Bearer {}", ctx.api_token))
+        .post(&eval_url)
+        .header("Authorization", admin_basic_header())
         .json(&deny_payload)
         .send()
         .await
@@ -275,8 +303,8 @@ async fn test_authzen_single_evaluation_permit_and_deny() {
     });
 
     let admin_resp = client
-        .post(format!("{}/access/v1/evaluation", ctx.http_base_url))
-        .header("Authorization", format!("Bearer {}", ctx.api_token))
+        .post(&eval_url)
+        .header("Authorization", admin_basic_header())
         .json(&admin_delete_payload)
         .send()
         .await
@@ -307,8 +335,8 @@ async fn test_authzen_single_evaluation_permit_and_deny() {
     });
 
     let viewer_resp = client
-        .post(format!("{}/access/v1/evaluation", ctx.http_base_url))
-        .header("Authorization", format!("Bearer {}", ctx.api_token))
+        .post(&eval_url)
+        .header("Authorization", admin_basic_header())
         .json(&viewer_delete_payload)
         .send()
         .await
@@ -328,6 +356,7 @@ async fn test_authzen_batch_evaluations() {
     let client = reqwest::Client::new();
 
     let batch_payload = json!({
+        "space_id": ctx.space_id,
         "subject": {
             "type": "User",
             "id": "alice"
@@ -364,30 +393,24 @@ async fn test_authzen_batch_evaluations() {
 
     let resp = client
         .post(format!("{}/access/v1/evaluations", ctx.http_base_url))
-        .header("Authorization", format!("Bearer {}", ctx.api_token))
+        .header("Authorization", admin_basic_header())
         .json(&batch_payload)
         .send()
         .await
         .expect("batch request should succeed");
 
-    let status = resp.status();
-    let text = resp.text().await.expect("text");
-    println!("Status: {status}, Body: {text}");
-    assert_eq!(status, StatusCode::OK);
-    let body: serde_json::Value = serde_json::from_str(&text).expect("json body");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.expect("json body");
 
     let evals = body["evaluations"].as_array().expect("evaluations array");
     assert_eq!(evals.len(), 3);
 
-    // 1st: read public -> true
     assert_eq!(evals[0]["id"], "eval-read-public");
     assert_eq!(evals[0]["decision"], true);
 
-    // 2nd: read top-secret -> false
     assert_eq!(evals[1]["id"], "eval-read-secret");
     assert_eq!(evals[1]["decision"], false);
 
-    // 3rd: delete without admin role -> false
     assert_eq!(evals[2]["id"], "eval-delete-nonadmin");
     assert_eq!(evals[2]["decision"], false);
 }
@@ -398,6 +421,7 @@ async fn test_authzen_authentication_unauthorized() {
     let client = reqwest::Client::new();
 
     let payload = json!({
+        "space_id": ctx.space_id,
         "subject": { "type": "User", "id": "alice" },
         "action": { "name": "read" },
         "resource": { "type": "Document", "id": "doc-1" }
@@ -410,60 +434,56 @@ async fn test_authzen_authentication_unauthorized() {
         .send()
         .await
         .expect("send");
-
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    // 2. Invalid Token
-    let resp_invalid = client
+    // 2. Bearer token when OAuth is disabled
+    let resp_bearer = client
         .post(format!("{}/access/v1/evaluation", ctx.http_base_url))
         .header("Authorization", "Bearer invalid-token-xyz")
         .json(&payload)
         .send()
         .await
         .expect("send");
+    assert_eq!(resp_bearer.status(), StatusCode::UNAUTHORIZED);
 
-    assert_eq!(resp_invalid.status(), StatusCode::UNAUTHORIZED);
+    // 3. Wrong Basic Auth password
+    let bad_basic = BASE64_STANDARD.encode(format!("{TEST_ADMIN_USER}:wrong-pass"));
+    let resp_bad_basic = client
+        .post(format!("{}/access/v1/evaluation", ctx.http_base_url))
+        .header("Authorization", format!("Basic {bad_basic}"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp_bad_basic.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
-async fn test_authzen_oauth_jwt_authentication() {
-    #[derive(serde::Serialize)]
-    struct TestClaims {
-        sub: String,
-        iss: String,
-        aud: String,
-        exp: u64,
-        space_id: String,
-    }
-
-    let jwt_secret = "my-super-secret-jwt-key-for-testing-12345";
-    let oauth_config = OAuthConfig {
-        enabled: true,
-        issuer: Some("https://idp.example.com".to_string()),
-        jwks_url: None,
-        audience: Some("rrm-service".to_string()),
-        space_claim: "space_id".to_string(),
-        secret_or_public_key: Some(jwt_secret.to_string()),
-    };
-
-    let ctx = setup_test_server(oauth_config).await;
+async fn test_authzen_oauth_jwt_authentication_and_group_isolation() {
+    let ctx = setup_test_server(test_oauth_config()).await;
     let client = reqwest::Client::new();
 
-    // 1. Generate a valid OAuth JWT token pointing to ctx.space_id
-    let claims = TestClaims {
-        sub: "oauth-user-123".to_string(),
-        iss: "https://idp.example.com".to_string(),
-        aud: "rrm-service".to_string(),
-        exp: 2_000_000_000,
-        space_id: ctx.space_id.clone(),
-    };
-
-    let jwt_token = encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(jwt_secret.as_bytes()),
-    )
-    .expect("jwt encode should succeed");
+    let group_jwt = mint_jwt(&json!({
+        "sub": "oauth-user-123",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-service",
+        "exp": 2_000_000_000u64,
+        "groups": [ctx.space_id]
+    }));
+    let other_group_jwt = mint_jwt(&json!({
+        "sub": "other-user",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-service",
+        "exp": 2_000_000_000u64,
+        "groups": ["other-space"]
+    }));
+    let space_claim_jwt = mint_jwt(&json!({
+        "sub": "m2m-client",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-service",
+        "exp": 2_000_000_000u64,
+        "space_id": ctx.space_id
+    }));
 
     let payload = json!({
         "subject": { "type": "User", "id": "alice" },
@@ -475,48 +495,63 @@ async fn test_authzen_oauth_jwt_authentication() {
         }
     });
 
-    // 2. Query with OAuth JWT token
+    // 1. OAuth JWT with single group infers space_id on /access/v1/evaluation
     let resp = client
         .post(format!("{}/access/v1/evaluation", ctx.http_base_url))
-        .header("Authorization", format!("Bearer {jwt_token}"))
+        .header("Authorization", format!("Bearer {group_jwt}"))
         .json(&payload)
         .send()
         .await
         .expect("send");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.expect("json body");
+    assert_eq!(body["decision"], true);
 
-    let status = resp.status();
-    let text = resp.text().await.expect("text");
-    println!("Status: {status}, Body: {text}");
-    assert_eq!(status, StatusCode::OK);
-    let body: serde_json::Value = serde_json::from_str(&text).expect("json body");
-    assert_eq!(
-        body["decision"], true,
-        "Valid OAuth JWT should authenticate successfully"
-    );
-
-    // 3. Fallback: native space token STILL works even when OAuth is enabled!
-    let fallback_resp = client
+    // 2. OAuth JWT with space_claim also succeeds
+    let m2m_resp = client
         .post(format!("{}/access/v1/evaluation", ctx.http_base_url))
-        .header("Authorization", format!("Bearer {}", ctx.api_token))
+        .header("Authorization", format!("Bearer {space_claim_jwt}"))
         .json(&payload)
         .send()
         .await
         .expect("send");
+    assert_eq!(m2m_resp.status(), StatusCode::OK);
 
-    assert_eq!(fallback_resp.status(), StatusCode::OK);
-    let fallback_body: serde_json::Value = fallback_resp.json().await.expect("json body");
-    assert_eq!(
-        fallback_body["decision"], true,
-        "Native token should still work seamlessly"
-    );
+    // 3. Cross-space OAuth JWT is rejected with 403 FORBIDDEN
+    let forbidden_resp = client
+        .post(format!(
+            "{}/spaces/{}/access/v1/evaluation",
+            ctx.http_base_url, ctx.space_id
+        ))
+        .header("Authorization", format!("Bearer {other_group_jwt}"))
+        .json(&payload)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(forbidden_resp.status(), StatusCode::FORBIDDEN);
+
+    // 4. Admin Basic Auth still works alongside OAuth
+    let basic_resp = client
+        .post(format!(
+            "{}/spaces/{}/access/v1/evaluation",
+            ctx.http_base_url, ctx.space_id
+        ))
+        .header("Authorization", admin_basic_header())
+        .json(&payload)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(basic_resp.status(), StatusCode::OK);
+    let basic_body: serde_json::Value = basic_resp.json().await.expect("json body");
+    assert_eq!(basic_body["decision"], true);
 }
 
 #[tokio::test]
-async fn test_authzen_grpc_service() {
+async fn test_authzen_grpc_service_with_basic_auth() {
     let ctx = setup_test_server(OAuthConfig::default()).await;
     let mut grpc_client = AuthorizationServiceClient::new(ctx.grpc_channel);
 
-    // 1. Single evaluation over gRPC
+    // 1. Single evaluation over gRPC with Admin Basic Auth
     let mut req = tonic::Request::new(EvaluationRequest {
         space_id: ctx.space_id.clone(),
         subject: Some(rrm::authzen_pb::Subject {
@@ -537,21 +572,16 @@ async fn test_authzen_grpc_service() {
         }),
         context: None,
     });
-
-    req.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {}", ctx.api_token).parse().unwrap(),
-    );
+    req.metadata_mut()
+        .insert("authorization", admin_basic_header().parse().unwrap());
 
     let resp = grpc_client
         .access_evaluation(req)
         .await
         .expect("grpc evaluation should succeed");
+    assert!(resp.into_inner().decision);
 
-    let val = resp.into_inner();
-    assert!(val.decision);
-
-    // 2. Batch evaluation over gRPC
+    // 2. Batch evaluation over gRPC with Admin Basic Auth
     let mut batch_req = tonic::Request::new(AccessEvaluationBatchRequest {
         space_id: ctx.space_id.clone(),
         subject: Some(rrm::authzen_pb::Subject {
@@ -601,21 +631,102 @@ async fn test_authzen_grpc_service() {
             },
         ],
     });
+    batch_req
+        .metadata_mut()
+        .insert("authorization", admin_basic_header().parse().unwrap());
 
-    batch_req.metadata_mut().insert(
-        "authorization",
-        format!("Bearer {}", ctx.api_token).parse().unwrap(),
-    );
-
-    let batch_resp = grpc_client
+    let batch_val = grpc_client
         .access_evaluation_batch(batch_req)
         .await
-        .expect("grpc batch evaluation should succeed");
-
-    let batch_val = batch_resp.into_inner();
+        .expect("grpc batch evaluation should succeed")
+        .into_inner();
     assert_eq!(batch_val.evaluations.len(), 2);
     assert_eq!(batch_val.evaluations[0].id, "item-1");
     assert!(batch_val.evaluations[0].decision);
     assert_eq!(batch_val.evaluations[1].id, "item-2");
     assert!(!batch_val.evaluations[1].decision);
+}
+
+#[tokio::test]
+async fn test_authzen_grpc_oauth_groups_authorization() {
+    let ctx = setup_test_server(test_oauth_config()).await;
+    let mut grpc_client = AuthorizationServiceClient::new(ctx.grpc_channel);
+
+    let single_group_jwt = mint_jwt(&json!({
+        "sub": "svc",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-service",
+        "exp": 2_000_000_000u64,
+        "groups": [ctx.space_id]
+    }));
+    let multi_group_jwt = mint_jwt(&json!({
+        "sub": "multi",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-service",
+        "exp": 2_000_000_000u64,
+        "groups": [ctx.space_id, "other-space"]
+    }));
+    let wrong_group_jwt = mint_jwt(&json!({
+        "sub": "other",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-service",
+        "exp": 2_000_000_000u64,
+        "groups": ["other-space"]
+    }));
+
+    let make_req = |space_id: String, jwt: &str| {
+        let mut req = tonic::Request::new(EvaluationRequest {
+            space_id,
+            subject: Some(rrm::authzen_pb::Subject {
+                r#type: "User".to_string(),
+                id: "alice".to_string(),
+                properties: None,
+            }),
+            action: Some(rrm::authzen_pb::Action {
+                name: "read".to_string(),
+                properties: None,
+            }),
+            resource: Some(rrm::authzen_pb::Resource {
+                r#type: "Document".to_string(),
+                id: "doc-1".to_string(),
+                properties: Some(json_to_prost_struct(&json!({
+                    "classification": "public"
+                }))),
+            }),
+            context: None,
+        });
+        req.metadata_mut()
+            .insert("authorization", format!("Bearer {jwt}").parse().unwrap());
+        req
+    };
+
+    // 1. Single-group JWT infers space_id when omitted
+    let inferred = grpc_client
+        .access_evaluation(make_req(String::new(), &single_group_jwt))
+        .await
+        .expect("single-group JWT should infer space_id")
+        .into_inner();
+    assert!(inferred.decision);
+
+    // 2. Multi-group JWT without explicit space_id is rejected as ambiguous
+    let ambig_err = grpc_client
+        .access_evaluation(make_req(String::new(), &multi_group_jwt))
+        .await
+        .expect_err("multi-group JWT must provide explicit space_id");
+    assert_eq!(ambig_err.code(), tonic::Code::InvalidArgument);
+
+    // 3. Multi-group JWT with explicit space_id succeeds
+    let explicit = grpc_client
+        .access_evaluation(make_req(ctx.space_id.clone(), &multi_group_jwt))
+        .await
+        .expect("multi-group JWT with explicit space_id should succeed")
+        .into_inner();
+    assert!(explicit.decision);
+
+    // 4. Wrong-group JWT is rejected with PermissionDenied
+    let denied = grpc_client
+        .access_evaluation(make_req(ctx.space_id.clone(), &wrong_group_jwt))
+        .await
+        .expect_err("wrong-group JWT must be denied");
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
 }

@@ -8,13 +8,13 @@ use axum::{
     routing::{get, post},
 };
 
-use crate::auth::OAuthValidator;
+use crate::auth::{AdminCredentials, OAuthValidator};
 use crate::store::Store;
 
 #[derive(Clone)]
 pub struct HttpAppState {
     pub store: Store,
-    pub admin_token: Arc<str>,
+    pub admin: AdminCredentials,
     pub oauth_validator: OAuthValidator,
     pub default_base_url: String,
 }

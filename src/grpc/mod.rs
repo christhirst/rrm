@@ -6,11 +6,9 @@ mod entity;
 mod policy;
 mod prost_json;
 
-use std::sync::Arc;
-
 use tonic::{Request, Status};
 
-use crate::auth::{verify_admin, verify_space_access};
+use crate::auth::{AdminCredentials, OAuthValidator, verify_admin, verify_space_access};
 use crate::cedar::parse_entity_uid;
 use crate::error::AppError;
 use crate::models::EntityRef;
@@ -27,26 +25,28 @@ pub use prost_json::{
 #[derive(Debug, Clone)]
 pub struct RrmService {
     store: Store,
-    admin_token: Arc<str>,
+    admin: AdminCredentials,
+    oauth: OAuthValidator,
 }
 
 impl RrmService {
-    pub fn new(store: Store, admin_token: impl Into<Arc<str>>) -> Self {
+    pub fn new(store: Store, admin: AdminCredentials, oauth: OAuthValidator) -> Self {
         Self {
             store,
-            admin_token: admin_token.into(),
+            admin,
+            oauth,
         }
     }
 
-    fn admin_request<T>(&self, req: Request<T>) -> Result<T, Status> {
+    async fn admin_request<T>(&self, req: Request<T>) -> Result<T, Status> {
         let (meta, _, msg) = req.into_parts();
-        verify_admin(&meta, &self.admin_token)?;
+        verify_admin(&meta, &self.admin, &self.oauth).await?;
         Ok(msg)
     }
 
     async fn space_request<T: HasSpaceId>(&self, req: Request<T>) -> Result<T, Status> {
         let (meta, _, msg) = req.into_parts();
-        verify_space_access(&meta, &self.store, &self.admin_token, msg.space_id()).await?;
+        verify_space_access(&meta, &self.store, &self.admin, &self.oauth, msg.space_id()).await?;
         Ok(msg)
     }
 

@@ -12,7 +12,6 @@ pub struct SpaceRecord {
     pub space_id: String,
     pub name: String,
     pub description: String,
-    pub api_token: String,
     pub created_at: String,
 }
 

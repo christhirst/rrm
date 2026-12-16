@@ -3,8 +3,8 @@
 `rrm` is a multi-tenant authorization microservice built in Rust with:
 - **[Cedar Policy](https://www.cedarpolicy.com/) (`cedar-policy` v4.14)**: Fast, expressive RBAC and ABAC policy evaluation.
 - **[SurrealDB](https://surrealdb.com/) (`surrealdb` v4.0.2)**: Multi-tenant entity and policy datastore for **Spaces**, **Policies**, **Users**, and generic **Cedar Entities** supporting embedded (`memory`, `surrealkv://`) and remote (`ws://`, `http://`, `grpc://`) engines.
-- **[Tonic gRPC](https://github.com/hyperium/tonic) (`tonic` v0.14)**: Strongly-typed gRPC services (`AdminService`, `PolicyService`, `EntityService`, `AuthorizationService`, and `authzen.authorization.v1.AuthorizationService`).
-- **[`config-rs`](https://crates.io/crates/config) (`config` v0.15)**: Layered configuration in `config/default.toml` with environment variable overrides.
+- **[Tonic gRPC](https://github.com/hyperium/tonic) (`tonic` v0.14 + `tonic-reflection` v0.14)**: Strongly-typed gRPC services (`AdminService`, `PolicyService`, `EntityService`, `AuthorizationService`, and `authzen.authorization.v1.AuthorizationService`) with **unauthenticated gRPC Server Reflection** (`v1` and `v1alpha`).
+- **[`config-rs`](https://crates.io/crates/config) (`config` v0.15)**: Layered configuration in `config/default.toml` with `RRM_*` environment variable overrides.
 
 ---
 
@@ -12,17 +12,17 @@
 
 ```text
 src/
-├── main.rs            # Binary entrypoint, 10 MiB Tokio stack, coordinated graceful shutdown
-├── lib.rs             # Crate modules and generated protobuf definitions
+├── main.rs            # Binary entrypoint, 10 MiB Tokio stack, reflection & graceful shutdown
+├── lib.rs             # Crate modules, protobuf definitions & reflection FileDescriptorSet
 ├── config.rs          # Layered TOML + RRM_* environment configuration
 ├── error.rs           # AppError and SurrealDB / gRPC / HTTP error mappings
 ├── models.rs          # Domain records and SpaceSnapshot
-├── auth/              # gRPC metadata checks & OAuth/OIDC JWT validation
+├── auth/              # Admin Basic Auth, OAuth/OIDC JWT validation (roles & groups) & gRPC guards
 ├── store/             # SurrealDB 4+ store (spaces, policies, users, entities, health/shutdown)
 ├── cedar/             # Cedar policy parsing, entity graph construction & evaluation
 ├── authzen/           # OpenID AuthZEN 1.0 DTOs and batch/single evaluator
 ├── grpc/              # RRM & AuthZEN Tonic gRPC service implementations
-└── http/              # Axum HTTP router, auth middleware & AuthZEN handlers
+└── http/              # Axum HTTP router, auth & AuthZEN handlers
 ```
 
 ---
@@ -31,9 +31,10 @@ src/
 
 ```mermaid
 flowchart LR
-    Admin["RRM Platform Admin"] -->|"gRPC (x-admin-token)\nAdminService"| GrpcServer["Tonic gRPC Server (rrm)"]
-    AppAdmin["App Admin / Owner"] -->|"gRPC (x-space-token)\nPolicyService + EntityService"| GrpcServer
-    ClientApp["Client App"] -->|"gRPC (x-space-token)\nAuthorizationService"| GrpcServer
+    ReflectClient["gRPC Tooling\n(grpcurl / Postman / Buf)"] -->|"gRPC Reflection v1 & v1alpha\n(No Auth Required)"| GrpcServer["Tonic gRPC Server (rrm)"]
+    Admin["RRM Platform Admin"] -->|"Basic Auth or OAuth (admin_role)\nAdminService"| GrpcServer
+    AppAdmin["App Admin / Owner"] -->|"OAuth JWT (groups claim) or Admin Basic Auth\nPolicyService + EntityService"| GrpcServer
+    ClientApp["Client App / PEP"] -->|"OAuth JWT (groups/space claim) or Admin Basic Auth\nAuthorizationService + AuthZEN"| GrpcServer
 
     Config["config/default.toml\n+ RRM__* env vars"] --> GrpcServer
     GrpcServer --> Store["SurrealDB Store\n(spaces, policies, users, entities)"]
@@ -41,9 +42,14 @@ flowchart LR
     Store -->|"Load Space Policies & Entities"| Engine
 ```
 
-The service separates responsibilities between two personas:
-1. **RRM Platform Admin**: Deploys and configures `rrm`, and uses `AdminService` to provision isolated **Spaces** for each application, issuing a unique `api_token` per space.
-2. **App Admin (App Owner) & Client Applications**: Uses the space's `api_token` to upload Cedar policies (`PolicyService`), manage `User` and resource entities in SurrealDB (`EntityService`), and evaluate authorization requests (`AuthorizationService`).
+### Authentication Model
+
+| Surface | Authentication | Authorization Rule |
+| :--- | :--- | :--- |
+| **gRPC Server Reflection** (`grpc.reflection.v1` & `v1alpha`) | **None** | Public schema discovery (`list` / `describe`) |
+| **HTTP AuthZEN Discovery** (`/.well-known/authzen-configuration`) | **None** | Public RFC 8615 metadata |
+| **`rrm.v1.AdminService`** | **Admin Basic Auth** or **OAuth JWT** | Basic Auth `[auth.admin]`, or OAuth JWT containing `auth.oauth.admin_role` in `roles_claim` |
+| **Space-Scoped gRPC** (`PolicyService`, `EntityService`, `AuthorizationService`, `authzen.authorization.v1.AuthorizationService`) & **HTTP AuthZEN Evaluation** | **Admin Basic Auth** or **OAuth JWT** | Admin credentials / `admin_role` (all spaces), or OAuth JWT whose `groups_claim` contains the target `space_id` (respecting `space_group_prefix`) or whose `space_claim` matches `space_id` |
 
 ---
 
@@ -57,20 +63,27 @@ Configuration is loaded using the `config = "0.15"` crate in the following order
 3. Custom file path specified by `RRM_CONFIG_PATH` (optional)
 4. Environment variables prefixed with `RRM_` and using `__` as nested key separator.
 
-Default [`config/default.toml`](file:///home/c/workspace/rrm/config/default.toml):
+Default [`config/default.toml`](config/default.toml):
 ```toml
 [server]
 listen_addr = "0.0.0.0:50051"
 http_listen_addr = "0.0.0.0:8080"
 
-[auth]
-admin_token = "admin-secret-token"
+[auth.admin]
+username = "admin"
+password = "change-me"
 
+# Optional OAuth 2.0 / OIDC Identity Provider (IdP) integration
+# Disabled by default so rrm can be tested and operated without an external IdP
 [auth.oauth]
 enabled = false
 issuer = ""
 jwks_url = ""
 audience = ""
+roles_claim = "roles"
+admin_role = "rrm-admin"
+groups_claim = "groups"
+space_group_prefix = ""
 space_claim = "space_id"
 
 [surrealdb]
@@ -82,13 +95,25 @@ database = "authz"
 # password = "root"
 ```
 
+> **Security Startup Guard**: `rrm` refuses to start if `auth.admin.password` is empty or still set to the placeholder `"change-me"`, or if `auth.admin.username` is empty or contains `:`. Override the admin credentials via `config/local.toml`, `RRM_CONFIG_PATH`, or the `RRM_AUTH__ADMIN__*` environment variables.
+
 #### Environment Variable Overrides
 | Environment Variable | Config Key | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `RRM_SERVER__LISTEN_ADDR` | `server.listen_addr` | `0.0.0.0:50051` | Socket address the gRPC server binds to |
 | `RRM_SERVER__HTTP_LISTEN_ADDR` | `server.http_listen_addr` | `0.0.0.0:8080` | Socket address the AuthZEN HTTP server binds to |
-| `RRM_AUTH__ADMIN_TOKEN` | `auth.admin_token` | `admin-secret-token` | Secret token required in `x-admin-token` header for `AdminService` |
-| `RRM_AUTH__OAUTH__ENABLED` | `auth.oauth.enabled` | `false` | Enable OAuth 2.0 / OIDC JWT authentication on HTTP AuthZEN endpoints |
+| `RRM_AUTH__ADMIN__USERNAME` | `auth.admin.username` | `admin` | Admin username for HTTP Basic Auth |
+| `RRM_AUTH__ADMIN__PASSWORD` | `auth.admin.password` | `change-me` | Admin password for HTTP Basic Auth *(must be overridden before startup)* |
+| `RRM_AUTH__OAUTH__ENABLED` | `auth.oauth.enabled` | `false` | Enable OAuth 2.0 / OIDC JWT authentication on gRPC & HTTP endpoints |
+| `RRM_AUTH__OAUTH__ISSUER` | `auth.oauth.issuer` | *(unset)* | Expected JWT `iss` claim |
+| `RRM_AUTH__OAUTH__JWKS_URL` | `auth.oauth.jwks_url` | *(unset)* | OIDC JWKS endpoint URL for signature verification |
+| `RRM_AUTH__OAUTH__AUDIENCE` | `auth.oauth.audience` | *(unset)* | Expected JWT `aud` claim |
+| `RRM_AUTH__OAUTH__ROLES_CLAIM` | `auth.oauth.roles_claim` | `roles` | JWT claim for role names (supports dot-paths such as `realm_access.roles`) |
+| `RRM_AUTH__OAUTH__ADMIN_ROLE` | `auth.oauth.admin_role` | `rrm-admin` | Role value granting platform admin access (`AdminService` & all spaces) |
+| `RRM_AUTH__OAUTH__GROUPS_CLAIM` | `auth.oauth.groups_claim` | `groups` | JWT claim listing spaces/groups the token may govern |
+| `RRM_AUTH__OAUTH__SPACE_GROUP_PREFIX` | `auth.oauth.space_group_prefix` | `""` | Optional prefix on group names (e.g. `"/rrm/"` or `"rrm-space:"`) |
+| `RRM_AUTH__OAUTH__SPACE_CLAIM` | `auth.oauth.space_claim` | `space_id` | Optional single-space JWT claim (fallback for single-tenant M2M tokens) |
+| `RRM_AUTH__OAUTH__SECRET_OR_PUBLIC_KEY` | `auth.oauth.secret_or_public_key` | *(unset)* | Optional static PEM public key or HMAC secret for offline JWT validation |
 | `RRM_SURREALDB__ENDPOINT` | `surrealdb.endpoint` | `memory` | SurrealDB connection (`memory`, `surrealkv://path/to/db`, `ws://host:8000`, `http://host:8000`, `grpc://host:8000`) |
 | `RRM_SURREALDB__NAMESPACE` | `surrealdb.namespace` | `rrm` | SurrealDB namespace |
 | `RRM_SURREALDB__DATABASE` | `surrealdb.database` | `authz` | SurrealDB database name |
@@ -101,11 +126,18 @@ database = "authz"
 
 #### Option A: Run Locally with Cargo
 ```bash
-# Run with default config (embedded in-memory SurrealDB)
+# Run with embedded in-memory SurrealDB and Admin Basic Auth credentials
+RRM_AUTH__ADMIN__USERNAME="admin" \
+RRM_AUTH__ADMIN__PASSWORD="local-dev-secret" \
 cargo run
 
-# Or run against an external SurrealDB instance with a custom admin token
-RRM_AUTH__ADMIN_TOKEN="prod-admin-secret" \
+# Or run against an external SurrealDB instance with OAuth enabled
+RRM_AUTH__ADMIN__USERNAME="admin" \
+RRM_AUTH__ADMIN__PASSWORD="prod-admin-secret" \
+RRM_AUTH__OAUTH__ENABLED="true" \
+RRM_AUTH__OAUTH__ISSUER="https://idp.example.com/realms/master" \
+RRM_AUTH__OAUTH__JWKS_URL="https://idp.example.com/realms/master/protocol/openid-connect/certs" \
+RRM_AUTH__OAUTH__AUDIENCE="rrm" \
 RRM_SURREALDB__ENDPOINT="ws://127.0.0.1:8000" \
 RRM_SURREALDB__USERNAME="root" \
 RRM_SURREALDB__PASSWORD="root" \
@@ -119,9 +151,23 @@ The container uses Google Distroless (`gcr.io/distroless/cc-debian12:nonroot`) f
 # Build the container image
 docker build -t rrm:latest .
 
-# Run container with default in-memory SurrealDB (exposing gRPC :50051 and AuthZEN HTTP :8080)
+# Run container with Admin Basic Auth configured via Docker ENV
 docker run --rm -p 50051:50051 -p 8080:8080 \
-  -e RRM_AUTH__ADMIN_TOKEN="prod-admin-secret" \
+  -e RRM_AUTH__ADMIN__USERNAME="admin" \
+  -e RRM_AUTH__ADMIN__PASSWORD="prod-admin-secret" \
+  rrm:latest
+
+# Or run container with both Admin Basic Auth and OAuth / OIDC IdP enabled
+docker run --rm -p 50051:50051 -p 8080:8080 \
+  -e RRM_AUTH__ADMIN__USERNAME="admin" \
+  -e RRM_AUTH__ADMIN__PASSWORD="prod-admin-secret" \
+  -e RRM_AUTH__OAUTH__ENABLED="true" \
+  -e RRM_AUTH__OAUTH__ISSUER="https://idp.example.com/realms/master" \
+  -e RRM_AUTH__OAUTH__JWKS_URL="https://idp.example.com/realms/master/protocol/openid-connect/certs" \
+  -e RRM_AUTH__OAUTH__AUDIENCE="rrm" \
+  -e RRM_AUTH__OAUTH__ADMIN_ROLE="rrm-admin" \
+  -e RRM_AUTH__OAUTH__GROUPS_CLAIM="groups" \
+  -e RRM_AUTH__OAUTH__SPACE_GROUP_PREFIX="/rrm/" \
   rrm:latest
 ```
 
@@ -134,20 +180,41 @@ To enable pushing to your Docker Hub repository:
    - `DOCKERHUB_USERNAME`: Your Docker Hub account or organization name.
    - `DOCKERHUB_TOKEN`: A Docker Hub Personal Access Token (PAT) with Read & Write access.
 
+---
+
+### 3. gRPC Server Reflection (No Authentication Required)
+
+Both **gRPC Server Reflection `v1`** and **`v1alpha`** are enabled by default with **no authentication required**, so you can inspect all services, RPCs, and message schemas without local `.proto` files or credentials:
+
+```bash
+# List all available gRPC services (no auth header needed)
+grpcurl -plaintext localhost:50051 list
+
+# Describe any service or message schema
+grpcurl -plaintext localhost:50051 describe rrm.v1.AdminService
+grpcurl -plaintext localhost:50051 describe rrm.v1.PolicyService
+grpcurl -plaintext localhost:50051 describe authzen.authorization.v1.AuthorizationService
+```
+
+Because reflection is active, none of the `grpcurl` method calls below require `-import-path` or `-proto` flags.
 
 ---
 
-### 3. Managing Application Spaces (RRM Admin gRPC Endpoints)
+### 4. Managing Application Spaces (RRM Admin gRPC Endpoints)
 
-All `rrm.v1.AdminService` calls require the `x-admin-token` gRPC metadata header matching `auth.admin_token`.
+All `rrm.v1.AdminService` calls require either:
+- **Admin Basic Auth**: `-H "authorization: Basic <base64(username:password)>"`
+- **OAuth Admin JWT**: `-H "authorization: Bearer <jwt>"` where the JWT contains `auth.oauth.admin_role` (default `"rrm-admin"`) in `auth.oauth.roles_claim` (default `"roles"`).
+
+Prepare your Basic Auth header once in your shell:
+```bash
+ADMIN_BASIC=$(printf 'admin:local-dev-secret' | base64)
+```
 
 #### Create a Space for an Application
-When you create a space for an application, `rrm` generates and returns a scoped `api_token` (`rrm_sp_<space_id>_...`). Give this `api_token` and `space_id` to the App Admin.
-
 ```bash
 grpcurl -plaintext \
-  -import-path proto -proto rrm/v1/rrm.proto \
-  -H "x-admin-token: admin-secret-token" \
+  -H "authorization: Basic ${ADMIN_BASIC}" \
   -d '{
     "space_id": "orders-app",
     "name": "Orders Service",
@@ -164,16 +231,14 @@ Example response:
     "name": "Orders Service",
     "description": "Authorization space for the Orders microservice",
     "createdAt": "1761865200"
-  },
-  "apiToken": "rrm_sp_orders-app_9f8b7c6d5e4a3b2c1d0e9f8a7b6c5d4e"
+  }
 }
 ```
 
 #### List All Spaces
 ```bash
 grpcurl -plaintext \
-  -import-path proto -proto rrm/v1/rrm.proto \
-  -H "x-admin-token: admin-secret-token" \
+  -H "authorization: Basic ${ADMIN_BASIC}" \
   -d '{}' \
   localhost:50051 rrm.v1.AdminService/ListSpaces
 ```
@@ -181,8 +246,7 @@ grpcurl -plaintext \
 #### Inspect a Space
 ```bash
 grpcurl -plaintext \
-  -import-path proto -proto rrm/v1/rrm.proto \
-  -H "x-admin-token: admin-secret-token" \
+  -H "authorization: Basic ${ADMIN_BASIC}" \
   -d '{"space_id": "orders-app"}' \
   localhost:50051 rrm.v1.AdminService/GetSpace
 ```
@@ -190,8 +254,7 @@ grpcurl -plaintext \
 #### Delete a Space (and all its Policies, Users, and Entities)
 ```bash
 grpcurl -plaintext \
-  -import-path proto -proto rrm/v1/rrm.proto \
-  -H "x-admin-token: admin-secret-token" \
+  -H "authorization: Basic ${ADMIN_BASIC}" \
   -d '{"space_id": "orders-app"}' \
   localhost:50051 rrm.v1.AdminService/DeleteSpace
 ```
@@ -200,13 +263,23 @@ grpcurl -plaintext \
 
 ## Part 2: Guide for App Admins & Application Developers
 
-Once the RRM Platform Admin creates a Space for your application, you receive:
-- `space_id` (e.g., `"orders-app"`)
-- `api_token` (e.g., `"rrm_sp_orders-app_..."`)
+Space-scoped gRPC services (`PolicyService`, `EntityService`, `AuthorizationService`, and `authzen.authorization.v1.AuthorizationService`) authenticate callers via the `authorization` metadata header using either:
+- **OAuth 2.0 / OIDC JWT** (`-H "authorization: Bearer <OAUTH_JWT>"`):
+  - The caller can govern or evaluate against `space_id` if the JWT's `groups` claim (`auth.oauth.groups_claim`) contains `<space_group_prefix><space_id>` (exact match), OR if the JWT's `space_claim` equals `space_id`, OR if the JWT holds `auth.oauth.admin_role`.
+  - Example JWT payload for governing `orders-app`:
+    ```json
+    {
+      "sub": "alice",
+      "iss": "https://idp.example.com/realms/master",
+      "aud": "rrm",
+      "groups": ["orders-app"],
+      "exp": 1900000000
+    }
+    ```
+- **Admin Basic Auth** (`-H "authorization: Basic ${ADMIN_BASIC}"`):
+  - Works even when `auth.oauth.enabled = false` for local development, testing, or platform administration across any space.
 
-Pass your token on every gRPC call using either:
-- `-H "x-space-token: <api_token>"`
-- `-H "authorization: Bearer <api_token>"`
+The examples below use `-H "authorization: Bearer <OAUTH_JWT>"` (substitute `-H "authorization: Basic ${ADMIN_BASIC}"` when running without an IdP).
 
 ---
 
@@ -217,8 +290,7 @@ All Cedar policies are validated for syntax errors before being stored in Surrea
 #### Upload a Single Policy (`UpsertPolicy`)
 ```bash
 grpcurl -plaintext \
-  -import-path proto -proto rrm/v1/rrm.proto \
-  -H "x-space-token: <YOUR_SPACE_API_TOKEN>" \
+  -H "authorization: Bearer <OAUTH_JWT>" \
   -d '{
     "space_id": "orders-app",
     "policy_id": "managers-approve-dept-orders",
@@ -232,8 +304,7 @@ grpcurl -plaintext \
 Set `"replace_existing": true` to atomically replace all existing policies in your space, or `false` to upsert alongside existing policies:
 ```bash
 grpcurl -plaintext \
-  -import-path proto -proto rrm/v1/rrm.proto \
-  -H "x-space-token: <YOUR_SPACE_API_TOKEN>" \
+  -H "authorization: Bearer <OAUTH_JWT>" \
   -d '{
     "space_id": "orders-app",
     "replace_existing": true,
@@ -262,15 +333,13 @@ grpcurl -plaintext \
 ```bash
 # List all policies in your space
 grpcurl -plaintext \
-  -import-path proto -proto rrm/v1/rrm.proto \
-  -H "x-space-token: <YOUR_SPACE_API_TOKEN>" \
+  -H "authorization: Bearer <OAUTH_JWT>" \
   -d '{"space_id": "orders-app"}' \
   localhost:50051 rrm.v1.PolicyService/ListPolicies
 
 # Delete a specific policy
 grpcurl -plaintext \
-  -import-path proto -proto rrm/v1/rrm.proto \
-  -H "x-space-token: <YOUR_SPACE_API_TOKEN>" \
+  -H "authorization: Bearer <OAUTH_JWT>" \
   -d '{"space_id": "orders-app", "policy_id": "forbid-frozen-orders"}' \
   localhost:50051 rrm.v1.PolicyService/DeletePolicy
 ```
@@ -286,8 +355,7 @@ Every User stored via `UpsertUser` is automatically projected into Cedar as `Use
 
 ```bash
 grpcurl -plaintext \
-  -import-path proto -proto rrm/v1/rrm.proto \
-  -H "x-space-token: <YOUR_SPACE_API_TOKEN>" \
+  -H "authorization: Bearer <OAUTH_JWT>" \
   -d '{
     "space_id": "orders-app",
     "user_id": "alice",
@@ -303,15 +371,13 @@ grpcurl -plaintext \
 ```bash
 # Get a single user
 grpcurl -plaintext \
-  -import-path proto -proto rrm/v1/rrm.proto \
-  -H "x-space-token: <YOUR_SPACE_API_TOKEN>" \
+  -H "authorization: Bearer <OAUTH_JWT>" \
   -d '{"space_id": "orders-app", "user_id": "alice"}' \
   localhost:50051 rrm.v1.EntityService/GetUser
 
 # List all users in the space
 grpcurl -plaintext \
-  -import-path proto -proto rrm/v1/rrm.proto \
-  -H "x-space-token: <YOUR_SPACE_API_TOKEN>" \
+  -H "authorization: Bearer <OAUTH_JWT>" \
   -d '{"space_id": "orders-app"}' \
   localhost:50051 rrm.v1.EntityService/ListUsers
 ```
@@ -322,8 +388,7 @@ Use `UpsertEntity` to store resources (`Order`, `Document`, `Project`) or hierar
 
 ```bash
 grpcurl -plaintext \
-  -import-path proto -proto rrm/v1/rrm.proto \
-  -H "x-space-token: <YOUR_SPACE_API_TOKEN>" \
+  -H "authorization: Bearer <OAUTH_JWT>" \
   -d '{
     "space_id": "orders-app",
     "uid": {"entity_type": "Order", "entity_id": "ord-100"},
@@ -341,8 +406,7 @@ Your application calls `rrm.v1.AuthorizationService/Authorize` to check whether 
 
 ```bash
 grpcurl -plaintext \
-  -import-path proto -proto rrm/v1/rrm.proto \
-  -H "x-space-token: <YOUR_SPACE_API_TOKEN>" \
+  -H "authorization: Bearer <OAUTH_JWT>" \
   -d '{
     "space_id": "orders-app",
     "principal": {"entity_type": "User", "entity_id": "alice"},
@@ -374,42 +438,49 @@ You can also pass transient `additional_entities` directly in `AuthorizeRequest`
 
 ### Endpoints Overview
 
-| Method | Endpoint | Description |
-| :--- | :--- | :--- |
-| `GET` | `/.well-known/authzen-configuration` | OpenID RFC 8615 metadata discovery document |
-| `GET` | `/spaces/{space_id}/.well-known/authzen-configuration` | Tenant-scoped metadata discovery |
-| `POST` | `/access/v1/evaluation` | Evaluates a single Subject-Action-Resource-Context (SARC) request |
-| `POST` | `/spaces/{space_id}/access/v1/evaluation` | Explicit space-scoped single evaluation |
-| `POST` | `/access/v1/evaluations` | Batch evaluates multiple access requests in a single round-trip |
-| `POST` | `/spaces/{space_id}/access/v1/evaluations` | Explicit space-scoped batch evaluations |
-| `gRPC` | `authzen.authorization.v1.AuthorizationService` | Canonical AuthZEN Protocol Buffers / gRPC service |
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/.well-known/authzen-configuration` | None | OpenID RFC 8615 metadata discovery document |
+| `GET` | `/spaces/{space_id}/.well-known/authzen-configuration` | None | Tenant-scoped metadata discovery |
+| `POST` | `/access/v1/evaluation` | Basic / OAuth | Evaluates a single Subject-Action-Resource-Context (SARC) request |
+| `POST` | `/spaces/{space_id}/access/v1/evaluation` | Basic / OAuth | Explicit space-scoped single evaluation |
+| `POST` | `/access/v1/evaluations` | Basic / OAuth | Batch evaluates multiple access requests in a single round-trip |
+| `POST` | `/spaces/{space_id}/access/v1/evaluations` | Basic / OAuth | Explicit space-scoped batch evaluations |
+| `gRPC` | `authzen.authorization.v1.AuthorizationService` | Basic / OAuth | Canonical AuthZEN Protocol Buffers / gRPC service |
 
 ---
 
-### Authentication Modes
+### Authentication Modes (gRPC & HTTP)
 
-#### Mode A: Frictionless Testing & Local Development (Zero IdP Dependency)
-By default, **no external Identity Provider (IdP) is required** (`auth.oauth.enabled = false`). You can test and operate `rrm` completely offline using your space's API token (`rrm_sp_<space_id>_...`) generated via `CreateSpace`:
+#### Mode A: Admin Basic Auth (Zero IdP Dependency)
+By default, **no external Identity Provider (IdP) is required** (`auth.oauth.enabled = false`). You can test and operate `rrm` completely offline using the configured admin credentials (`[auth.admin]` or `RRM_AUTH__ADMIN__USERNAME` / `RRM_AUTH__ADMIN__PASSWORD`):
 
 ```bash
-# Pass token via standard Authorization header
--H "Authorization: Bearer rrm_sp_orders-app_..."
-```
-`rrm` automatically resolves the associated space from the token.
+# HTTP curl
+curl -u "admin:local-dev-secret" ...
 
-#### Mode B: Optional OAuth 2.0 / OIDC Identity Provider (IdP)
-When integrating with an IdP (such as Keycloak, Okta, Auth0, or Entra ID), enable OAuth in `config/default.toml` or via environment variables:
+# Or explicit Authorization header (HTTP & gRPC)
+-H "Authorization: Basic $(printf 'admin:local-dev-secret' | base64)"
+```
+When authenticating as admin on `/access/v1/evaluation` or AuthZEN gRPC, specify the target space via the URL path (`/spaces/{space_id}/...`), request payload (`"space_id"`), or `x-space-id` header/metadata.
+
+#### Mode B: OAuth 2.0 / OIDC Identity Provider (IdP)
+When integrating with an IdP (such as Keycloak, Okta, Auth0, Authentik, or Entra ID), enable OAuth in `config/default.toml` or via environment variables:
 
 ```toml
 [auth.oauth]
 enabled = true
 issuer = "https://idp.example.com/realms/master"
 jwks_url = "https://idp.example.com/realms/master/protocol/openid-connect/certs"
-audience = "my-application"
-space_claim = "space_id" # JWT claim indicating the target space
+audience = "rrm"
+roles_claim = "roles"              # supports nested paths like "realm_access.roles"
+admin_role = "rrm-admin"           # grants AdminService & cross-space access
+groups_claim = "groups"            # spaces this token may govern / evaluate
+space_group_prefix = ""            # optional prefix, e.g. "/rrm/" for Keycloak group paths
+space_claim = "space_id"           # optional single-space claim for M2M tokens
 # secret_or_public_key = "-----BEGIN PUBLIC KEY...-----" # optional static key for testing
 ```
-When enabled, `rrm` validates incoming JWT tokens against the IdP's JWKS. Native space API tokens still work as a fallback so testing remains frictionless.
+When enabled, `rrm` validates incoming `Authorization: Bearer <jwt>` tokens against the IdP's JWKS (or static key) and verifies that the caller is authorized for the target space via `groups_claim`, `space_claim`, or `admin_role`. Admin Basic Auth remains available alongside OAuth.
 
 ---
 
@@ -428,13 +499,13 @@ Response:
 }
 ```
 
-#### 2. Single Access Evaluation (`POST /access/v1/evaluation`)
+#### 2. Single Access Evaluation (`POST /spaces/{space_id}/access/v1/evaluation`)
 Evaluates whether a subject is permitted to execute an action on a resource.
 > **Note**: Per the AuthZEN specification, access authorization denials return an HTTP `200 OK` with `"decision": false`.
 
 ```bash
-curl -X POST http://localhost:8080/access/v1/evaluation \
-  -H "Authorization: Bearer <YOUR_SPACE_API_TOKEN>" \
+curl -X POST http://localhost:8080/spaces/orders-app/access/v1/evaluation \
+  -H "Authorization: Bearer <OAUTH_JWT>" \
   -H "Content-Type: application/json" \
   -d '{
     "subject": {
@@ -462,6 +533,7 @@ curl -X POST http://localhost:8080/access/v1/evaluation \
     }
   }' | jq .
 ```
+*(Without an IdP, replace `-H "Authorization: Bearer <OAUTH_JWT>"` with `-u "admin:local-dev-secret"`.)*
 
 Permitted Response (`200 OK`):
 ```json
@@ -487,12 +559,12 @@ Denied Response (`200 OK`):
 }
 ```
 
-#### 3. Batch Access Evaluations (`POST /access/v1/evaluations`)
+#### 3. Batch Access Evaluations (`POST /spaces/{space_id}/access/v1/evaluations`)
 Evaluate multiple authorization decisions in a single round-trip. Common attributes at the root are automatically inherited by individual evaluation items:
 
 ```bash
-curl -X POST http://localhost:8080/access/v1/evaluations \
-  -H "Authorization: Bearer <YOUR_SPACE_API_TOKEN>" \
+curl -X POST http://localhost:8080/spaces/orders-app/access/v1/evaluations \
+  -H "Authorization: Bearer <OAUTH_JWT>" \
   -H "Content-Type: application/json" \
   -d '{
     "subject": {
@@ -565,12 +637,11 @@ Response (`200 OK`):
 
 ### AuthZEN gRPC Service
 
-You can also evaluate AuthZEN authorization requests over high-performance gRPC via `proto/authzen/v1/authzen.proto`:
+You can also evaluate AuthZEN authorization requests over high-performance gRPC (`authzen.authorization.v1.AuthorizationService`, discoverable via reflection):
 
 ```bash
 grpcurl -plaintext \
-  -import-path proto -proto authzen/v1/authzen.proto \
-  -H "authorization: Bearer <YOUR_SPACE_API_TOKEN>" \
+  -H "authorization: Bearer <OAUTH_JWT>" \
   -d '{
     "space_id": "orders-app",
     "subject": {"type": "User", "id": "alice"},
@@ -584,8 +655,9 @@ grpcurl -plaintext \
 
 ## Testing & Verification
 
-Run the unit and end-to-end gRPC integration test suite:
+Run formatting, lints, and the unit + end-to-end gRPC/HTTP integration test suite:
 ```bash
-cargo test --all-targets
+cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
 ```

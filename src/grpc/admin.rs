@@ -14,16 +14,14 @@ impl AdminService for RrmService {
         &self,
         request: Request<CreateSpaceRequest>,
     ) -> Result<Response<CreateSpaceResponse>, Status> {
-        let req = self.admin_request(request)?;
+        let req = self.admin_request(request).await?;
         let created = self
             .store
             .create_space(&req.space_id, &req.name, &req.description)
             .await?;
-        let api_token = created.api_token.clone();
 
         Ok(Response::new(CreateSpaceResponse {
             space: Some(created.into()),
-            api_token,
         }))
     }
 
@@ -31,7 +29,7 @@ impl AdminService for RrmService {
         &self,
         request: Request<GetSpaceRequest>,
     ) -> Result<Response<GetSpaceResponse>, Status> {
-        let req = self.admin_request(request)?;
+        let req = self.admin_request(request).await?;
         let space = self.store.get_space(&req.space_id).await?;
         Ok(Response::new(GetSpaceResponse {
             space: Some(space.into()),
@@ -42,7 +40,7 @@ impl AdminService for RrmService {
         &self,
         request: Request<ListSpacesRequest>,
     ) -> Result<Response<ListSpacesResponse>, Status> {
-        self.admin_request(request)?;
+        self.admin_request(request).await?;
         let spaces = self.store.list_spaces().await?;
         Ok(Response::new(ListSpacesResponse {
             spaces: spaces.into_iter().map(Into::into).collect(),
@@ -53,7 +51,7 @@ impl AdminService for RrmService {
         &self,
         request: Request<DeleteSpaceRequest>,
     ) -> Result<Response<DeleteSpaceResponse>, Status> {
-        let req = self.admin_request(request)?;
+        let req = self.admin_request(request).await?;
         let deleted = self.store.delete_space(&req.space_id).await?;
         Ok(Response::new(DeleteSpaceResponse { deleted }))
     }

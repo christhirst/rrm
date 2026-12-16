@@ -1,12 +1,7 @@
-use std::sync::Arc;
-
 use tonic::metadata::MetadataMap;
 use tonic::{Request, Response, Status};
 
-use crate::auth::{
-    AUTHORIZATION_HEADER, SPACE_TOKEN_HEADER, extract_space_id_from_native_token, first_token,
-    metadata_str, verify_space_access,
-};
+use crate::auth::{AdminCredentials, OAuthValidator, verify_authzen_grpc_space};
 use crate::authzen::{
     AuthzenAction, AuthzenBatchItemRequest, AuthzenBatchRequest, AuthzenResource, AuthzenSubject,
     evaluate_authzen, evaluate_authzen_batch,
@@ -20,45 +15,35 @@ use crate::store::Store;
 
 use super::prost_json::{json_to_prost_struct, prost_struct_to_json};
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct AuthzenGrpcService {
     store: Store,
-    admin_token: Arc<str>,
+    admin: AdminCredentials,
+    oauth: OAuthValidator,
 }
 
 impl AuthzenGrpcService {
-    pub fn new(store: Store, admin_token: impl Into<Arc<str>>) -> Self {
+    pub fn new(store: Store, admin: AdminCredentials, oauth: OAuthValidator) -> Self {
         Self {
             store,
-            admin_token: admin_token.into(),
+            admin,
+            oauth,
         }
     }
 
-    /// Resolves the target space (from the request, or inferred from a native space
-    /// token) and verifies the caller may access it.
     async fn authenticate_space(
         &self,
         metadata: &MetadataMap,
         req_space_id: &str,
     ) -> Result<String, Status> {
-        let space_id = match req_space_id.trim() {
-            "" => {
-                let token = first_token(
-                    |k| metadata_str(metadata, k),
-                    &[SPACE_TOKEN_HEADER, AUTHORIZATION_HEADER],
-                )
-                .ok_or_else(|| Status::unauthenticated("Missing authentication token"))?;
-                extract_space_id_from_native_token(token)
-                    .ok_or_else(|| {
-                        Status::invalid_argument("space_id is required in request or token")
-                    })?
-                    .to_string()
-            }
-            explicit => explicit.to_string(),
-        };
-
-        verify_space_access(metadata, &self.store, &self.admin_token, &space_id).await?;
-        Ok(space_id)
+        Ok(verify_authzen_grpc_space(
+            metadata,
+            &self.store,
+            &self.admin,
+            &self.oauth,
+            req_space_id,
+        )
+        .await?)
     }
 }
 

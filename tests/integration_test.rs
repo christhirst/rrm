@@ -1,13 +1,21 @@
 use std::net::SocketAddr;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use jsonwebtoken::{EncodingKey, Header, encode};
+use serde_json::json;
 use tokio::net::TcpListener;
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Request;
 use tonic::metadata::MetadataValue;
 use tonic::transport::{Channel, Server};
+use tonic_reflection::pb::{v1 as reflect_v1, v1alpha as reflect_v1alpha};
 
-use rrm::config::SurrealDbConfig;
-use rrm::grpc::RrmService;
+use rrm::auth::{AdminCredentials, OAuthValidator};
+use rrm::authzen_pb::authorization_service_server::AuthorizationServiceServer as AuthzenAuthorizationServiceServer;
+use rrm::config::{OAuthConfig, SurrealDbConfig};
+use rrm::grpc::{AuthzenGrpcService, RrmService};
 use rrm::pb::{
     AuthDecision, AuthorizeRequest, CedarEntityRecord, CreateSpaceRequest, DeletePolicyRequest,
     DeleteSpaceRequest, DeleteUserRequest, EntityUidMsg, GetPolicyRequest, GetUserRequest,
@@ -21,9 +29,11 @@ use rrm::pb::{
 };
 use rrm::store::Store;
 
-const TEST_ADMIN_TOKEN: &str = "super-secret-admin-key";
+const TEST_ADMIN_USER: &str = "admin";
+const TEST_ADMIN_PASS: &str = "super-secret-admin-pass";
+const TEST_JWT_SECRET: &str = "integration-test-jwt-secret-key-12345";
 
-async fn start_test_server() -> (SocketAddr, Channel) {
+async fn start_test_server(oauth_config: OAuthConfig) -> (SocketAddr, Channel) {
     let store = Store::connect(&SurrealDbConfig {
         endpoint: "memory".to_string(),
         namespace: "test_rrm".to_string(),
@@ -34,7 +44,20 @@ async fn start_test_server() -> (SocketAddr, Channel) {
     .await
     .expect("in-memory SurrealDB should connect");
 
-    let service = RrmService::new(store, TEST_ADMIN_TOKEN);
+    let admin = AdminCredentials::new(TEST_ADMIN_USER, TEST_ADMIN_PASS);
+    let oauth = OAuthValidator::new(oauth_config);
+
+    let service = RrmService::new(store.clone(), admin.clone(), oauth.clone());
+    let authzen_service = AuthzenGrpcService::new(store, admin, oauth);
+
+    let reflection_v1 = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(rrm::FILE_DESCRIPTOR_SET)
+        .build_v1()
+        .expect("v1 reflection service should build");
+    let reflection_v1alpha = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(rrm::FILE_DESCRIPTOR_SET)
+        .build_v1alpha()
+        .expect("v1alpha reflection service should build");
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -43,10 +66,13 @@ async fn start_test_server() -> (SocketAddr, Channel) {
 
     tokio::spawn(async move {
         Server::builder()
+            .add_service(reflection_v1)
+            .add_service(reflection_v1alpha)
             .add_service(AdminServiceServer::new(service.clone()))
             .add_service(PolicyServiceServer::new(service.clone()))
             .add_service(EntityServiceServer::new(service.clone()))
             .add_service(AuthorizationServiceServer::new(service))
+            .add_service(AuthzenAuthorizationServiceServer::new(authzen_service))
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
             .expect("gRPC test server failed");
@@ -62,34 +88,204 @@ async fn start_test_server() -> (SocketAddr, Channel) {
     (addr, channel)
 }
 
-fn with_admin<T>(msg: T) -> Request<T> {
+fn with_basic_auth<T>(msg: T, username: &str, password: &str) -> Request<T> {
+    let encoded = BASE64_STANDARD.encode(format!("{username}:{password}"));
     let mut req = Request::new(msg);
     req.metadata_mut().insert(
-        "x-admin-token",
-        MetadataValue::try_from(TEST_ADMIN_TOKEN).expect("valid header"),
+        "authorization",
+        MetadataValue::try_from(format!("Basic {encoded}")).expect("valid header"),
     );
     req
 }
 
-fn with_space_token<T>(msg: T, token: &str) -> Request<T> {
+fn with_admin_basic<T>(msg: T) -> Request<T> {
+    with_basic_auth(msg, TEST_ADMIN_USER, TEST_ADMIN_PASS)
+}
+
+fn with_bearer<T>(msg: T, token: &str) -> Request<T> {
     let mut req = Request::new(msg);
     req.metadata_mut().insert(
-        "x-space-token",
-        MetadataValue::try_from(token).expect("valid header"),
+        "authorization",
+        MetadataValue::try_from(format!("Bearer {token}")).expect("valid header"),
     );
     req
+}
+
+fn mint_jwt(claims: &serde_json::Value) -> String {
+    encode(
+        &Header::default(),
+        claims,
+        &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+    )
+    .expect("jwt encode should succeed")
+}
+
+fn test_oauth_config() -> OAuthConfig {
+    OAuthConfig {
+        enabled: true,
+        issuer: Some("https://idp.example.com".to_string()),
+        audience: Some("rrm-grpc".to_string()),
+        secret_or_public_key: Some(TEST_JWT_SECRET.to_string()),
+        ..OAuthConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn grpc_reflection_v1_and_v1alpha_work_without_authentication() {
+    let (_addr, channel) = start_test_server(OAuthConfig::default()).await;
+
+    let expected_services = [
+        "rrm.v1.AdminService",
+        "rrm.v1.PolicyService",
+        "rrm.v1.EntityService",
+        "rrm.v1.AuthorizationService",
+        "authzen.authorization.v1.AuthorizationService",
+    ];
+
+    // 1. Reflection v1: ListServices without any auth metadata
+    let mut v1_client =
+        reflect_v1::server_reflection_client::ServerReflectionClient::new(channel.clone());
+    let list_req = reflect_v1::ServerReflectionRequest {
+        host: String::new(),
+        message_request: Some(
+            reflect_v1::server_reflection_request::MessageRequest::ListServices(String::new()),
+        ),
+    };
+    let mut v1_stream = v1_client
+        .server_reflection_info(Request::new(tokio_stream::once(list_req)))
+        .await
+        .expect("v1 reflection stream should succeed without auth")
+        .into_inner();
+    let v1_resp = v1_stream
+        .next()
+        .await
+        .expect("v1 response present")
+        .expect("v1 response ok");
+    let Some(reflect_v1::server_reflection_response::MessageResponse::ListServicesResponse(
+        v1_services,
+    )) = v1_resp.message_response
+    else {
+        panic!("expected v1 ListServicesResponse");
+    };
+    let v1_names: Vec<&str> = v1_services
+        .service
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    for expected in expected_services {
+        assert!(
+            v1_names.contains(&expected),
+            "v1 reflection missing {expected}; got {v1_names:?}"
+        );
+    }
+
+    // 2. Reflection v1: FileContainingSymbol for both RRM and AuthZEN (incl. imported Struct)
+    for symbol in [
+        "rrm.v1.AdminService",
+        "authzen.authorization.v1.AuthorizationService",
+        "google.protobuf.Struct",
+    ] {
+        let sym_req = reflect_v1::ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                reflect_v1::server_reflection_request::MessageRequest::FileContainingSymbol(
+                    symbol.to_string(),
+                ),
+            ),
+        };
+        let mut stream = v1_client
+            .server_reflection_info(Request::new(tokio_stream::once(sym_req)))
+            .await
+            .expect("symbol reflection should succeed")
+            .into_inner();
+        let resp = stream
+            .next()
+            .await
+            .expect("symbol response present")
+            .expect("symbol response ok");
+        assert!(
+            matches!(
+                resp.message_response,
+                Some(
+                    reflect_v1::server_reflection_response::MessageResponse::FileDescriptorResponse(
+                        _
+                    )
+                )
+            ),
+            "expected FileDescriptorResponse for {symbol}"
+        );
+    }
+
+    // 3. Reflection v1alpha: ListServices without any auth metadata
+    let mut v1alpha_client =
+        reflect_v1alpha::server_reflection_client::ServerReflectionClient::new(channel);
+    let alpha_req = reflect_v1alpha::ServerReflectionRequest {
+        host: String::new(),
+        message_request: Some(
+            reflect_v1alpha::server_reflection_request::MessageRequest::ListServices(String::new()),
+        ),
+    };
+    let mut alpha_stream = v1alpha_client
+        .server_reflection_info(Request::new(tokio_stream::once(alpha_req)))
+        .await
+        .expect("v1alpha reflection stream should succeed without auth")
+        .into_inner();
+    let alpha_resp = alpha_stream
+        .next()
+        .await
+        .expect("v1alpha response present")
+        .expect("v1alpha response ok");
+    let Some(reflect_v1alpha::server_reflection_response::MessageResponse::ListServicesResponse(
+        alpha_services,
+    )) = alpha_resp.message_response
+    else {
+        panic!("expected v1alpha ListServicesResponse");
+    };
+    let alpha_names: Vec<&str> = alpha_services
+        .service
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    for expected in expected_services {
+        assert!(
+            alpha_names.contains(&expected),
+            "v1alpha reflection missing {expected}; got {alpha_names:?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
-    let (_addr, channel) = start_test_server().await;
+    let (_addr, channel) = start_test_server(test_oauth_config()).await;
 
     let mut admin_client = AdminServiceClient::new(channel.clone());
     let mut policy_client = PolicyServiceClient::new(channel.clone());
     let mut entity_client = EntityServiceClient::new(channel.clone());
     let mut authz_client = AuthorizationServiceClient::new(channel);
 
-    // 1. Unauthenticated Admin call should be rejected
+    let orders_jwt = mint_jwt(&json!({
+        "sub": "orders-owner",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-grpc",
+        "exp": 2_000_000_000u64,
+        "groups": ["orders-app"]
+    }));
+    let hr_jwt = mint_jwt(&json!({
+        "sub": "hr-owner",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-grpc",
+        "exp": 2_000_000_000u64,
+        "groups": ["hr-app"]
+    }));
+    let oauth_admin_jwt = mint_jwt(&json!({
+        "sub": "platform-admin",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-grpc",
+        "exp": 2_000_000_000u64,
+        "roles": ["rrm-admin"]
+    }));
+
+    // 1. Unauthenticated and invalid Admin calls must be rejected
     let unauth_err = admin_client
         .create_space(Request::new(CreateSpaceRequest {
             space_id: "orders-app".to_string(),
@@ -100,72 +296,102 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
         .expect_err("unauthenticated create_space should fail");
     assert_eq!(unauth_err.code(), tonic::Code::Unauthenticated);
 
-    // 2. Admin creates two isolated Spaces: `orders-app` and `hr-app`
+    let bad_basic_err = admin_client
+        .list_spaces(with_basic_auth(
+            ListSpacesRequest {},
+            TEST_ADMIN_USER,
+            "wrong-password",
+        ))
+        .await
+        .expect_err("wrong basic auth password should fail");
+    assert_eq!(bad_basic_err.code(), tonic::Code::Unauthenticated);
+
+    // Non-admin OAuth JWT cannot invoke AdminService
+    let non_admin_oauth_err = admin_client
+        .list_spaces(with_bearer(ListSpacesRequest {}, &orders_jwt))
+        .await
+        .expect_err("non-admin OAuth token must be denied on AdminService");
+    assert_eq!(non_admin_oauth_err.code(), tonic::Code::PermissionDenied);
+
+    // 2. Admin Basic Auth creates `orders-app`, OAuth admin creates `hr-app`
     let orders_space_resp = admin_client
-        .create_space(with_admin(CreateSpaceRequest {
+        .create_space(with_admin_basic(CreateSpaceRequest {
             space_id: "orders-app".to_string(),
             name: "Orders Service".to_string(),
             description: "Order management app".to_string(),
         }))
         .await
-        .expect("admin should create orders-app space")
+        .expect("admin Basic Auth should create orders-app space")
         .into_inner();
-    let orders_token = orders_space_resp.api_token;
-    assert_ne!(orders_token, "");
+    assert_eq!(
+        orders_space_resp.space.expect("space").space_id,
+        "orders-app"
+    );
 
     let hr_space_resp = admin_client
-        .create_space(with_admin(CreateSpaceRequest {
-            space_id: "hr-app".to_string(),
-            name: "HR Service".to_string(),
-            description: "Human resources app".to_string(),
-        }))
+        .create_space(with_bearer(
+            CreateSpaceRequest {
+                space_id: "hr-app".to_string(),
+                name: "HR Service".to_string(),
+                description: "Human resources app".to_string(),
+            },
+            &oauth_admin_jwt,
+        ))
         .await
-        .expect("admin should create hr-app space")
+        .expect("OAuth admin should create hr-app space")
         .into_inner();
-    let hr_token = hr_space_resp.api_token;
-    assert_ne!(orders_token, hr_token);
+    assert_eq!(hr_space_resp.space.expect("space").space_id, "hr-app");
 
     let listed_spaces = admin_client
-        .list_spaces(with_admin(ListSpacesRequest {}))
+        .list_spaces(with_admin_basic(ListSpacesRequest {}))
         .await
         .expect("list_spaces should succeed")
         .into_inner()
         .spaces;
     assert_eq!(listed_spaces.len(), 2);
 
-    // 3. Cross-space isolation check: `hr-app` token cannot upload policies to `orders-app`
+    // Unauthenticated request to a non-existent space must return Unauthenticated (no space enumeration)
+    let enum_err = policy_client
+        .list_policies(Request::new(ListPoliciesRequest {
+            space_id: "does-not-exist".to_string(),
+        }))
+        .await
+        .expect_err("unauthenticated request should fail before store lookup");
+    assert_eq!(enum_err.code(), tonic::Code::Unauthenticated);
+
+    // 3. Cross-space isolation check: `hr-app` group JWT cannot upload policies to `orders-app`
     let cross_tenant_err = policy_client
-        .upsert_policy(with_space_token(
+        .upsert_policy(with_bearer(
             UpsertPolicyRequest {
                 space_id: "orders-app".to_string(),
                 policy_id: "unauthorized-policy".to_string(),
                 description: "Should fail".to_string(),
                 cedar_text: "permit(principal, action, resource);".to_string(),
             },
-            &hr_token,
+            &hr_jwt,
         ))
         .await
-        .expect_err("cross-tenant token must be rejected");
+        .expect_err("cross-tenant group JWT must be rejected");
     assert_eq!(cross_tenant_err.code(), tonic::Code::PermissionDenied);
 
     // 4. App Owner uploads invalid Cedar syntax -> rejected with INVALID_ARGUMENT
     let syntax_err = policy_client
-        .upsert_policy(with_space_token(
+        .upsert_policy(with_bearer(
             UpsertPolicyRequest {
                 space_id: "orders-app".to_string(),
                 policy_id: "broken-policy".to_string(),
                 description: "Broken Cedar syntax".to_string(),
                 cedar_text: "permit(principal == , action, resource);".to_string(),
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect_err("invalid Cedar syntax must be rejected");
     assert_eq!(syntax_err.code(), tonic::Code::InvalidArgument);
 
-    // 5. App Owner uploads Cedar policies for `orders-app`
+    // 5. App Owner (via `groups: ["orders-app"]` JWT) uploads Cedar policies for `orders-app`
     let uploaded = policy_client
-        .upload_policy_set(with_space_token(
+        .upload_policy_set(with_bearer(
             UploadPolicySetRequest {
                 space_id: "orders-app".to_string(),
                 replace_existing: true,
@@ -216,7 +442,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
                     },
                 ],
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("upload_policy_set should succeed")
@@ -224,11 +450,11 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
     assert_eq!(uploaded.policies.len(), 3);
 
     let policies_list = policy_client
-        .list_policies(with_space_token(
+        .list_policies(with_bearer(
             ListPoliciesRequest {
                 space_id: "orders-app".to_string(),
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("list_policies should succeed")
@@ -237,12 +463,12 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
     assert_eq!(policies_list.len(), 3);
 
     let single_policy = policy_client
-        .get_policy(with_space_token(
+        .get_policy(with_bearer(
             GetPolicyRequest {
                 space_id: "orders-app".to_string(),
                 policy_id: "owners-view-own-orders".to_string(),
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("get_policy should succeed")
@@ -253,7 +479,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
 
     // 6. Put Users in SurrealDB via gRPC `EntityService::UpsertUser`
     entity_client
-        .upsert_user(with_space_token(
+        .upsert_user(with_bearer(
             UpsertUserRequest {
                 space_id: "orders-app".to_string(),
                 user_id: "alice".to_string(),
@@ -263,13 +489,13 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
                 attributes_json: r#"{"department": "logistics", "approval_limit": 5000}"#
                     .to_string(),
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("upsert_user alice should succeed");
 
     entity_client
-        .upsert_user(with_space_token(
+        .upsert_user(with_bearer(
             UpsertUserRequest {
                 space_id: "orders-app".to_string(),
                 user_id: "bob".to_string(),
@@ -278,18 +504,18 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
                 groups: vec!["procurement".to_string()],
                 attributes_json: r#"{"department": "logistics", "approval_limit": 0}"#.to_string(),
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("upsert_user bob should succeed");
 
     let fetched_alice = entity_client
-        .get_user(with_space_token(
+        .get_user(with_bearer(
             GetUserRequest {
                 space_id: "orders-app".to_string(),
                 user_id: "alice".to_string(),
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("get_user alice should succeed")
@@ -300,11 +526,11 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
     assert_eq!(fetched_alice.roles, vec!["manager".to_string()]);
 
     let users_in_space = entity_client
-        .list_users(with_space_token(
+        .list_users(with_bearer(
             ListUsersRequest {
                 space_id: "orders-app".to_string(),
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("list_users should succeed")
@@ -314,7 +540,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
 
     // 7. Put Order entities in SurrealDB via gRPC `EntityService::UpsertEntity`
     entity_client
-        .upsert_entity(with_space_token(
+        .upsert_entity(with_bearer(
             UpsertEntityRequest {
                 space_id: "orders-app".to_string(),
                 uid: Some(EntityUidMsg {
@@ -330,13 +556,13 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
                 }"#
                 .to_string(),
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("upsert_entity ord-100 should succeed");
 
     entity_client
-        .upsert_entity(with_space_token(
+        .upsert_entity(with_bearer(
             UpsertEntityRequest {
                 space_id: "orders-app".to_string(),
                 uid: Some(EntityUidMsg {
@@ -352,18 +578,18 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
                 }"#
                 .to_string(),
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("upsert_entity ord-frozen should succeed");
 
     let stored_orders = entity_client
-        .list_entities(with_space_token(
+        .list_entities(with_bearer(
             ListEntitiesRequest {
                 space_id: "orders-app".to_string(),
                 entity_type: "Order".to_string(),
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("list_entities should succeed")
@@ -373,9 +599,9 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
 
     // 8. Evaluate Authorization Requests against Cedar Policies + SurrealDB Entity Store
 
-    // Case A: Manager Alice approves ord-100 (same dept, amount 1200 <= 5000, not frozen) -> ALLOW
+    // Case A: Manager Alice approves ord-100 -> ALLOW
     let eval_alice_approve = authz_client
-        .authorize(with_space_token(
+        .authorize(with_bearer(
             AuthorizeRequest {
                 space_id: "orders-app".to_string(),
                 principal: Some(EntityUidMsg {
@@ -393,7 +619,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
                 context_json: "{}".to_string(),
                 additional_entities: vec![],
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("authorize alice approve ord-100 should succeed")
@@ -405,9 +631,9 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
         vec!["managers-approve-dept-orders".to_string()]
     );
 
-    // Case B: Buyer Bob tries to approve ord-100 (not in Role::"manager") -> DENY
+    // Case B: Buyer Bob tries to approve ord-100 -> DENY
     let eval_bob_approve = authz_client
-        .authorize(with_space_token(
+        .authorize(with_bearer(
             AuthorizeRequest {
                 space_id: "orders-app".to_string(),
                 principal: Some(EntityUidMsg {
@@ -425,7 +651,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
                 context_json: "{}".to_string(),
                 additional_entities: vec![],
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("authorize bob approve ord-100 should succeed")
@@ -433,9 +659,9 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
     assert!(!eval_bob_approve.allowed);
     assert_eq!(eval_bob_approve.decision, AuthDecision::Deny as i32);
 
-    // Case C: Buyer Bob views ord-100 (owner == User::"bob") -> ALLOW
+    // Case C: Buyer Bob views ord-100 -> ALLOW
     let eval_bob_view = authz_client
-        .authorize(with_space_token(
+        .authorize(with_bearer(
             AuthorizeRequest {
                 space_id: "orders-app".to_string(),
                 principal: Some(EntityUidMsg {
@@ -453,7 +679,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
                 context_json: "{}".to_string(),
                 additional_entities: vec![],
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("authorize bob view ord-100 should succeed")
@@ -466,7 +692,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
 
     // Case D: Manager Alice tries to approve ord-frozen -> DENY due to forbid policy
     let eval_alice_frozen = authz_client
-        .authorize(with_space_token(
+        .authorize(with_bearer(
             AuthorizeRequest {
                 space_id: "orders-app".to_string(),
                 principal: Some(EntityUidMsg {
@@ -484,7 +710,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
                 context_json: "{}".to_string(),
                 additional_entities: vec![],
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("authorize alice approve ord-frozen should succeed")
@@ -495,42 +721,39 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
         vec!["forbid-frozen-orders".to_string()]
     );
 
-    // Case E: Transient additional_entities passed at evaluation time (e.g. unsaved order > limit)
+    // Case E: Transient additional_entities passed at evaluation time (using Admin Basic Auth)
     let eval_over_limit = authz_client
-        .authorize(with_space_token(
-            AuthorizeRequest {
+        .authorize(with_admin_basic(AuthorizeRequest {
+            space_id: "orders-app".to_string(),
+            principal: Some(EntityUidMsg {
+                entity_type: "User".to_string(),
+                entity_id: "alice".to_string(),
+            }),
+            action: Some(EntityUidMsg {
+                entity_type: "Action".to_string(),
+                entity_id: "approve".to_string(),
+            }),
+            resource: Some(EntityUidMsg {
+                entity_type: "Order".to_string(),
+                entity_id: "ord-999".to_string(),
+            }),
+            context_json: "{}".to_string(),
+            additional_entities: vec![CedarEntityRecord {
                 space_id: "orders-app".to_string(),
-                principal: Some(EntityUidMsg {
-                    entity_type: "User".to_string(),
-                    entity_id: "alice".to_string(),
-                }),
-                action: Some(EntityUidMsg {
-                    entity_type: "Action".to_string(),
-                    entity_id: "approve".to_string(),
-                }),
-                resource: Some(EntityUidMsg {
+                uid: Some(EntityUidMsg {
                     entity_type: "Order".to_string(),
                     entity_id: "ord-999".to_string(),
                 }),
-                context_json: "{}".to_string(),
-                additional_entities: vec![CedarEntityRecord {
-                    space_id: "orders-app".to_string(),
-                    uid: Some(EntityUidMsg {
-                        entity_type: "Order".to_string(),
-                        entity_id: "ord-999".to_string(),
-                    }),
-                    parents: vec![],
-                    attributes_json: r#"{
-                        "department": "logistics",
-                        "amount": 9500,
-                        "frozen": false
-                    }"#
-                    .to_string(),
-                    updated_at: String::new(),
-                }],
-            },
-            &orders_token,
-        ))
+                parents: vec![],
+                attributes_json: r#"{
+                    "department": "logistics",
+                    "amount": 9500,
+                    "frozen": false
+                }"#
+                .to_string(),
+                updated_at: String::new(),
+            }],
+        }))
         .await
         .expect("authorize alice approve ord-999 should succeed")
         .into_inner();
@@ -538,12 +761,12 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
 
     // 9. Test Delete operations for Policy, User, and Space
     let del_policy = policy_client
-        .delete_policy(with_space_token(
+        .delete_policy(with_bearer(
             DeletePolicyRequest {
                 space_id: "orders-app".to_string(),
                 policy_id: "owners-view-own-orders".to_string(),
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("delete_policy should succeed")
@@ -551,12 +774,12 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
     assert!(del_policy.deleted);
 
     let del_user = entity_client
-        .delete_user(with_space_token(
+        .delete_user(with_bearer(
             DeleteUserRequest {
                 space_id: "orders-app".to_string(),
                 user_id: "bob".to_string(),
             },
-            &orders_token,
+            &orders_jwt,
         ))
         .await
         .expect("delete_user should succeed")
@@ -564,11 +787,99 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
     assert!(del_user.deleted);
 
     let del_space = admin_client
-        .delete_space(with_admin(DeleteSpaceRequest {
+        .delete_space(with_admin_basic(DeleteSpaceRequest {
             space_id: "hr-app".to_string(),
         }))
         .await
         .expect("delete_space should succeed")
         .into_inner();
     assert!(del_space.deleted);
+}
+
+#[tokio::test]
+async fn oauth_group_prefix_enforced_and_disabled_oauth_allows_only_basic_auth() {
+    // 1. Server with space_group_prefix = "/rrm/"
+    let mut prefixed_oauth = test_oauth_config();
+    prefixed_oauth.space_group_prefix = "/rrm/".to_string();
+    let (_addr1, channel1) = start_test_server(prefixed_oauth).await;
+
+    let mut admin_client = AdminServiceClient::new(channel1.clone());
+    let mut policy_client = PolicyServiceClient::new(channel1);
+
+    admin_client
+        .create_space(with_admin_basic(CreateSpaceRequest {
+            space_id: "orders-app".to_string(),
+            name: "Orders".to_string(),
+            description: String::new(),
+        }))
+        .await
+        .expect("create_space");
+
+    let prefixed_jwt = mint_jwt(&json!({
+        "sub": "svc",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-grpc",
+        "exp": 2_000_000_000u64,
+        "groups": ["/rrm/orders-app"]
+    }));
+    let unprefixed_jwt = mint_jwt(&json!({
+        "sub": "svc",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-grpc",
+        "exp": 2_000_000_000u64,
+        "groups": ["orders-app"]
+    }));
+
+    policy_client
+        .list_policies(with_bearer(
+            ListPoliciesRequest {
+                space_id: "orders-app".to_string(),
+            },
+            &prefixed_jwt,
+        ))
+        .await
+        .expect("prefixed group should grant space access");
+
+    let err = policy_client
+        .list_policies(with_bearer(
+            ListPoliciesRequest {
+                space_id: "orders-app".to_string(),
+            },
+            &unprefixed_jwt,
+        ))
+        .await
+        .expect_err("unprefixed group must be rejected when prefix is configured");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    // 2. Server with OAuth disabled -> Bearer rejected, Admin Basic Auth succeeds
+    let (_addr2, channel2) = start_test_server(OAuthConfig::default()).await;
+    let mut admin2 = AdminServiceClient::new(channel2.clone());
+    let mut policy2 = PolicyServiceClient::new(channel2);
+
+    admin2
+        .create_space(with_admin_basic(CreateSpaceRequest {
+            space_id: "local-space".to_string(),
+            name: "Local".to_string(),
+            description: String::new(),
+        }))
+        .await
+        .expect("admin Basic Auth works without OAuth");
+
+    let bearer_err = policy2
+        .list_policies(with_bearer(
+            ListPoliciesRequest {
+                space_id: "local-space".to_string(),
+            },
+            &prefixed_jwt,
+        ))
+        .await
+        .expect_err("Bearer JWT must fail when OAuth is disabled");
+    assert_eq!(bearer_err.code(), tonic::Code::Unauthenticated);
+
+    policy2
+        .list_policies(with_admin_basic(ListPoliciesRequest {
+            space_id: "local-space".to_string(),
+        }))
+        .await
+        .expect("Admin Basic Auth works on space services when OAuth is disabled");
 }

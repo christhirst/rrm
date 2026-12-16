@@ -1,52 +1,139 @@
 mod grpc;
 mod oauth;
 
+use std::fmt;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use subtle::ConstantTimeEq;
 
-pub use grpc::{metadata_str, verify_admin, verify_space_access};
+use crate::error::AppError;
+
+pub use grpc::{metadata_str, verify_admin, verify_authzen_grpc_space, verify_space_access};
 pub use oauth::{OAuthClaims, OAuthValidator};
 
-pub const ADMIN_TOKEN_HEADER: &str = "x-admin-token";
-pub const SPACE_TOKEN_HEADER: &str = "x-space-token";
-pub const SPACE_ID_HEADER: &str = "x-space-id";
 pub const AUTHORIZATION_HEADER: &str = "authorization";
+pub const SPACE_ID_HEADER: &str = "x-space-id";
 
-/// Prefix of native RRM space API tokens (`rrm_sp_<space_id>_<uuid>`).
-pub const NATIVE_TOKEN_PREFIX: &str = "rrm_sp_";
+/// Platform admin Basic Auth credentials (`[auth.admin]`).
+#[derive(Clone)]
+pub struct AdminCredentials {
+    username: Arc<str>,
+    password: Arc<str>,
+}
 
-/// Strips an optional (case-insensitive) `Bearer ` scheme prefix and surrounding whitespace.
-pub fn extract_bearer_or_raw(value: &str) -> &str {
-    let value = value.trim();
-    match value.split_at_checked(7) {
-        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer ") => rest.trim(),
-        _ => value,
+impl fmt::Debug for AdminCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdminCredentials")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
     }
 }
 
-/// Returns the first non-empty bearer/raw token found under `headers`, in order.
-///
-/// `lookup` abstracts over tonic `MetadataMap` and axum `HeaderMap`.
-pub fn first_token<'a>(
-    lookup: impl Fn(&str) -> Option<&'a str>,
-    headers: &[&str],
-) -> Option<&'a str> {
-    headers
-        .iter()
-        .find_map(|name| lookup(name))
-        .map(extract_bearer_or_raw)
+impl AdminCredentials {
+    pub fn new(username: impl Into<Arc<str>>, password: impl Into<Arc<str>>) -> Self {
+        Self {
+            username: username.into(),
+            password: password.into(),
+        }
+    }
+
+    /// Constant-time verification of a Base64-encoded RFC 7617 Basic Auth payload
+    /// (`base64("username:password")`).
+    pub fn verify_basic_payload(&self, base64_payload: &str) -> bool {
+        let Ok(decoded) = BASE64_STANDARD.decode(base64_payload.trim()) else {
+            return false;
+        };
+        let Ok(decoded_str) = std::str::from_utf8(&decoded) else {
+            return false;
+        };
+        let Some((user, pass)) = decoded_str.split_once(':') else {
+            return false;
+        };
+        if user.is_empty() || pass.is_empty() {
+            return false;
+        }
+        let user_ok = user.as_bytes().ct_eq(self.username.as_bytes());
+        let pass_ok = pass.as_bytes().ct_eq(self.password.as_bytes());
+        bool::from(user_ok & pass_ok)
+    }
 }
 
-/// Compares two secrets in constant time (with respect to their contents).
-/// Empty candidates never match.
-pub fn tokens_match(candidate: &str, expected: &str) -> bool {
-    !candidate.is_empty() && bool::from(candidate.as_bytes().ct_eq(expected.as_bytes()))
+/// Parsed `Authorization` header scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizationHeader<'a> {
+    Basic(&'a str),
+    Bearer(&'a str),
+    Unsupported,
 }
 
-/// Extracts `space_id` from a native RRM API token (`rrm_sp_<space_id>_<uuid>`).
-pub fn extract_space_id_from_native_token(token: &str) -> Option<&str> {
-    let rest = token.strip_prefix(NATIVE_TOKEN_PREFIX)?;
-    let (space_id, _) = rest.rsplit_once('_')?;
-    (!space_id.is_empty()).then_some(space_id)
+/// Parses an HTTP / gRPC `Authorization` header value (`Basic <b64>` or `Bearer <jwt>`).
+pub fn parse_authorization_header(value: &str) -> AuthorizationHeader<'_> {
+    let value = value.trim();
+    if let Some((scheme, rest)) = value.split_at_checked(6)
+        && scheme.eq_ignore_ascii_case("basic ")
+    {
+        let payload = rest.trim();
+        return if payload.is_empty() {
+            AuthorizationHeader::Unsupported
+        } else {
+            AuthorizationHeader::Basic(payload)
+        };
+    }
+    if let Some((scheme, rest)) = value.split_at_checked(7)
+        && scheme.eq_ignore_ascii_case("bearer ")
+    {
+        let token = rest.trim();
+        return if token.is_empty() {
+            AuthorizationHeader::Unsupported
+        } else {
+            AuthorizationHeader::Bearer(token)
+        };
+    }
+    AuthorizationHeader::Unsupported
+}
+
+/// Identity resolved from an `Authorization` header.
+#[derive(Debug, Clone)]
+pub enum AuthenticatedCaller {
+    /// Authenticated via configured admin Basic Auth credentials.
+    Admin,
+    /// Authenticated via a validated OAuth 2.0 / OIDC JWT.
+    OAuth(Box<OAuthClaims>),
+}
+
+/// Authenticates an `Authorization` header using either Admin Basic Auth or OAuth JWT.
+pub async fn authenticate_authorization_header(
+    header_value: Option<&str>,
+    admin: &AdminCredentials,
+    oauth: &OAuthValidator,
+) -> Result<AuthenticatedCaller, AppError> {
+    let Some(raw) = header_value else {
+        return Err(AppError::unauthenticated(
+            "Missing 'authorization' header (expected Basic or Bearer)",
+        ));
+    };
+
+    match parse_authorization_header(raw) {
+        AuthorizationHeader::Basic(payload) => {
+            if admin.verify_basic_payload(payload) {
+                Ok(AuthenticatedCaller::Admin)
+            } else {
+                Err(AppError::unauthenticated(
+                    "Invalid admin Basic Auth credentials",
+                ))
+            }
+        }
+        AuthorizationHeader::Bearer(token) => {
+            let claims = oauth.validate_jwt(token).await?;
+            Ok(AuthenticatedCaller::OAuth(Box::new(claims)))
+        }
+        AuthorizationHeader::Unsupported => Err(AppError::unauthenticated(
+            "Unsupported authorization scheme; expected 'Basic' or 'Bearer'",
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -54,37 +141,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extract_bearer_or_raw_handles_scheme_case_and_whitespace() {
-        assert_eq!(extract_bearer_or_raw("Bearer abc"), "abc");
-        assert_eq!(extract_bearer_or_raw("bearer abc"), "abc");
-        assert_eq!(extract_bearer_or_raw("BEARER  abc "), "abc");
-        assert_eq!(extract_bearer_or_raw(" raw-token "), "raw-token");
-        assert_eq!(extract_bearer_or_raw("short"), "short");
+    fn parse_authorization_header_handles_schemes_case_and_whitespace() {
+        assert_eq!(
+            parse_authorization_header("Basic dXNlcjpwYXNz"),
+            AuthorizationHeader::Basic("dXNlcjpwYXNz")
+        );
+        assert_eq!(
+            parse_authorization_header("  basic  dXNlcjpwYXNz  "),
+            AuthorizationHeader::Basic("dXNlcjpwYXNz")
+        );
+        assert_eq!(
+            parse_authorization_header("Bearer jwt.token.here"),
+            AuthorizationHeader::Bearer("jwt.token.here")
+        );
+        assert_eq!(
+            parse_authorization_header("BEARER  jwt.token.here "),
+            AuthorizationHeader::Bearer("jwt.token.here")
+        );
+        assert_eq!(
+            parse_authorization_header("Basic   "),
+            AuthorizationHeader::Unsupported
+        );
+        assert_eq!(
+            parse_authorization_header("Bearer "),
+            AuthorizationHeader::Unsupported
+        );
+        assert_eq!(
+            parse_authorization_header("raw-token"),
+            AuthorizationHeader::Unsupported
+        );
+        assert_eq!(
+            parse_authorization_header("Digest abc"),
+            AuthorizationHeader::Unsupported
+        );
     }
 
     #[test]
-    fn extract_space_id_from_native_token_parses_underscored_ids() {
-        assert_eq!(
-            extract_space_id_from_native_token("rrm_sp_billing_0123abcd"),
-            Some("billing")
-        );
-        assert_eq!(
-            extract_space_id_from_native_token("rrm_sp_my_space_0123abcd"),
-            Some("my_space")
-        );
-        assert_eq!(extract_space_id_from_native_token("rrm_sp__0123abcd"), None);
-        assert_eq!(
-            extract_space_id_from_native_token("rrm_sp_nounderscore"),
-            None
-        );
-        assert_eq!(extract_space_id_from_native_token("other_token"), None);
+    fn admin_credentials_verify_basic_payload_handles_valid_and_invalid_inputs() {
+        let creds = AdminCredentials::new("admin", "s3cr3t:with:colons");
+        let valid = BASE64_STANDARD.encode("admin:s3cr3t:with:colons");
+        assert!(creds.verify_basic_payload(&valid));
+
+        let wrong_user = BASE64_STANDARD.encode("other:s3cr3t:with:colons");
+        assert!(!creds.verify_basic_payload(&wrong_user));
+
+        let wrong_pass = BASE64_STANDARD.encode("admin:wrong");
+        assert!(!creds.verify_basic_payload(&wrong_pass));
+
+        let missing_colon = BASE64_STANDARD.encode("admin");
+        assert!(!creds.verify_basic_payload(&missing_colon));
+
+        let empty_pass = BASE64_STANDARD.encode("admin:");
+        assert!(!creds.verify_basic_payload(&empty_pass));
+
+        assert!(!creds.verify_basic_payload("!!!not-base64!!!"));
     }
 
     #[test]
-    fn tokens_match_rejects_empty_and_mismatched_tokens() {
-        assert!(tokens_match("secret", "secret"));
-        assert!(!tokens_match("secret", "secreT"));
-        assert!(!tokens_match("secret", "secret-longer"));
-        assert!(!tokens_match("", ""));
+    fn admin_credentials_debug_redacts_password() {
+        let creds = AdminCredentials::new("admin", "top-secret-pw");
+        let dbg = format!("{creds:?}");
+        assert!(dbg.contains("admin"));
+        assert!(!dbg.contains("top-secret-pw"));
     }
 }

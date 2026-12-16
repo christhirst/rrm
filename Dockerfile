@@ -32,5 +32,17 @@ STOPSIGNAL SIGTERM
 ENV RRM_SERVER__LISTEN_ADDR="0.0.0.0:50051"
 ENV RRM_SERVER__HTTP_LISTEN_ADDR="0.0.0.0:8080"
 
+# Configure admin Basic Auth credentials at runtime (do not bake secrets into the image):
+#   -e RRM_AUTH__ADMIN__USERNAME="admin"
+#   -e RRM_AUTH__ADMIN__PASSWORD="<strong-secret>"
+# Optional OAuth 2.0 / OIDC JWT configuration at runtime:
+#   -e RRM_AUTH__OAUTH__ENABLED="true"
+#   -e RRM_AUTH__OAUTH__ISSUER="https://idp.example.com/realms/master"
+#   -e RRM_AUTH__OAUTH__JWKS_URL="https://idp.example.com/realms/master/protocol/openid-connect/certs"
+#   -e RRM_AUTH__OAUTH__AUDIENCE="rrm"
+#   -e RRM_AUTH__OAUTH__ADMIN_ROLE="rrm-admin"
+#   -e RRM_AUTH__OAUTH__GROUPS_CLAIM="groups"
+#   -e RRM_AUTH__OAUTH__SPACE_GROUP_PREFIX=""
+
 ENTRYPOINT ["/app/rrm"]
 

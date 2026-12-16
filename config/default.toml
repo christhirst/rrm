@@ -2,8 +2,9 @@
 listen_addr = "0.0.0.0:50051"
 http_listen_addr = "0.0.0.0:8080"
 
-[auth]
-admin_token = "admin-secret-token"
+[auth.admin]
+username = "admin"
+password = "change-me"
 
 # Optional OAuth 2.0 / OIDC Identity Provider (IdP) integration
 # Disabled by default so rrm can be tested and operated without an external IdP
@@ -12,6 +13,10 @@ enabled = false
 issuer = ""
 jwks_url = ""
 audience = ""
+roles_claim = "roles"
+admin_role = "rrm-admin"
+groups_claim = "groups"
+space_group_prefix = ""
 space_claim = "space_id"
 
 

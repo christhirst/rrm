@@ -45,7 +45,7 @@ message CedarEntityRecord {
 }
 
 // ============================================================================
-// AdminService (RRM Platform Admin - requires `x-admin-token` metadata)
+// AdminService (RRM Platform Admin - requires Admin Basic Auth or OAuth admin role)
 // ============================================================================
 
 service AdminService {
@@ -63,7 +63,8 @@ message CreateSpaceRequest {
 
 message CreateSpaceResponse {
   Space space = 1;
-  string api_token = 2;
+  reserved 2;
+  reserved "api_token";
 }
 
 message GetSpaceRequest {
@@ -89,7 +90,7 @@ message DeleteSpaceResponse {
 }
 
 // ============================================================================
-// PolicyService (App Admin - requires `x-space-token` metadata for space_id)
+// PolicyService (App Admin - requires OAuth JWT with space group/claim or Admin Basic Auth)
 // ============================================================================
 
 service PolicyService {

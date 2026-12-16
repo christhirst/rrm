@@ -1,7 +1,5 @@
 use surrealdb::types::RecordId;
-use uuid::Uuid;
 
-use crate::auth::NATIVE_TOKEN_PREFIX;
 use crate::error::AppError;
 use crate::models::SpaceRecord;
 
@@ -49,10 +47,6 @@ impl Store {
                 name.to_string()
             },
             description: description.to_string(),
-            api_token: format!(
-                "{NATIVE_TOKEN_PREFIX}{space_id}_{}",
-                Uuid::new_v4().simple()
-            ),
             created_at: now_timestamp(),
         };
 

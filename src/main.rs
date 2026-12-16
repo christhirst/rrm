@@ -1,14 +1,13 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 use tokio::sync::watch;
 use tonic::transport::Server;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-use rrm::auth::OAuthValidator;
+use rrm::auth::{AdminCredentials, OAuthValidator};
 use rrm::authzen_pb::authorization_service_server::AuthorizationServiceServer as AuthzenAuthorizationServiceServer;
-use rrm::config::AppConfig;
+use rrm::config::{AppConfig, DEFAULT_ADMIN_PASSWORD};
 use rrm::grpc::{AuthzenGrpcService, RrmService};
 use rrm::http::{HttpAppState, create_http_router};
 use rrm::pb::{
@@ -17,8 +16,6 @@ use rrm::pb::{
     entity_service_server::EntityServiceServer, policy_service_server::PolicyServiceServer,
 };
 use rrm::store::Store;
-
-const DEFAULT_INSECURE_ADMIN_TOKEN: &str = "admin-secret-token";
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -71,14 +68,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let cfg = AppConfig::load()?;
 
-    if cfg.auth.admin_token.trim().is_empty()
-        || cfg.auth.admin_token == DEFAULT_INSECURE_ADMIN_TOKEN
-    {
+    if cfg.auth.admin.username.trim().is_empty() || cfg.auth.admin.username.contains(':') {
         tracing::error!(
-            "Insecure default admin token detected. You must set a custom auth.admin_token (e.g. via RRM_AUTH__ADMIN_TOKEN environment variable)."
+            "Invalid admin username. Configure a non-empty auth.admin.username without ':' (e.g. via RRM_AUTH__ADMIN__USERNAME)."
         );
         return Err(
-            "Refusing to start with insecure default or empty admin token. Please configure auth.admin_token."
+            "Refusing to start with invalid admin username. Please configure auth.admin.username."
+                .into(),
+        );
+    }
+
+    if cfg.auth.admin.password.trim().is_empty()
+        || cfg.auth.admin.password == DEFAULT_ADMIN_PASSWORD
+    {
+        tracing::error!(
+            "Insecure default or empty admin password detected. You must set a custom auth.admin.password (e.g. via RRM_AUTH__ADMIN__PASSWORD environment variable or config/local.toml)."
+        );
+        return Err(
+            "Refusing to start with insecure default or empty admin password. Please configure auth.admin.password."
                 .into(),
         );
     }
@@ -94,11 +101,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     let store = Store::connect(&cfg.surrealdb).await?;
 
-    let admin_token: Arc<str> = cfg.auth.admin_token.into();
-    let service = RrmService::new(store.clone(), admin_token.clone());
-    let authzen_service = AuthzenGrpcService::new(store.clone(), admin_token.clone());
+    let admin = AdminCredentials::new(cfg.auth.admin.username, cfg.auth.admin.password);
+    let oauth_validator = OAuthValidator::new(cfg.auth.oauth);
 
-    info!(%grpc_addr, "Starting RRM Cedar Policy & SurrealDB gRPC Server");
+    let service = RrmService::new(store.clone(), admin.clone(), oauth_validator.clone());
+    let authzen_service =
+        AuthzenGrpcService::new(store.clone(), admin.clone(), oauth_validator.clone());
+
+    let reflection_v1 = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(rrm::FILE_DESCRIPTOR_SET)
+        .build_v1()?;
+    let reflection_v1alpha = tonic_reflection::server::Builder::configure()
+        .register_encoded_file_descriptor_set(rrm::FILE_DESCRIPTOR_SET)
+        .build_v1alpha()?;
+
+    info!(%grpc_addr, "Starting RRM Cedar Policy & SurrealDB gRPC Server (with unauthenticated reflection)");
     info!(%http_addr, "Starting RRM AuthZEN HTTP REST Server");
 
     let (shutdown_tx, grpc_shutdown_rx) = watch::channel(false);
@@ -111,6 +128,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let grpc_server = Server::builder()
+        .add_service(reflection_v1)
+        .add_service(reflection_v1alpha)
         .add_service(AdminServiceServer::new(service.clone()))
         .add_service(PolicyServiceServer::new(service.clone()))
         .add_service(EntityServiceServer::new(service.clone()))
@@ -118,10 +137,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(AuthzenAuthorizationServiceServer::new(authzen_service))
         .serve_with_shutdown(grpc_addr, wait_for_shutdown(grpc_shutdown_rx));
 
-    let oauth_validator = OAuthValidator::new(cfg.auth.oauth);
     let http_app_state = HttpAppState {
         store: store.clone(),
-        admin_token,
+        admin,
         oauth_validator,
         default_base_url: format!("http://{http_addr}"),
     };

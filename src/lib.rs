@@ -8,6 +8,10 @@ pub mod http;
 pub mod models;
 pub mod store;
 
+/// Encoded protobuf `FileDescriptorSet` covering all RRM and `AuthZEN` gRPC services,
+/// served via unauthenticated gRPC Server Reflection (`v1` and `v1alpha`).
+pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("rrm_descriptor");
+
 /// Generated protobuf/gRPC types for the RRM management & authorization API.
 #[allow(unused_qualifications, clippy::all, clippy::pedantic)]
 pub mod pb {
