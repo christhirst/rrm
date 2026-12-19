@@ -1,5 +1,6 @@
 mod entities;
 mod expr;
+mod governance;
 mod policy;
 
 use cedar_policy::{Authorizer, Decision, PolicySet, Request};
@@ -12,6 +13,10 @@ use entities::EntityGraph;
 pub use entities::build_entities;
 pub use expr::{
     build_context, json_value_to_restricted_expr, parse_attributes_json, parse_entity_uid,
+};
+pub use governance::{
+    GovernancePrincipal, NsAction, ProjectedJwtClaims, SkippedClaim, evaluate_ns_action,
+    ns_policy_permits, project_jwt_claims,
 };
 pub use policy::{build_policy_set, validate_and_parse_policy};
 
@@ -148,6 +153,7 @@ mod tests {
         let policies = vec![
             StoredPolicy {
                 space_id: "billing".to_string(),
+                kind: "app".to_string(),
                 policy_id: "allow-editors-same-dept".to_string(),
                 description: "Editors in the same department can edit documents".to_string(),
                 cedar_text: r#"
@@ -164,6 +170,7 @@ mod tests {
             },
             StoredPolicy {
                 space_id: "billing".to_string(),
+                kind: "app".to_string(),
                 policy_id: "forbid-archived".to_string(),
                 description: "Cannot edit archived documents".to_string(),
                 cedar_text: r#"

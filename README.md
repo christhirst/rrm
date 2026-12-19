@@ -17,9 +17,9 @@ src/
 ├── config.rs          # Layered TOML + RRM_* environment configuration
 ├── error.rs           # AppError and SurrealDB / gRPC / HTTP error mappings
 ├── models.rs          # Domain records and SpaceSnapshot
-├── auth/              # Admin Basic Auth, OAuth/OIDC JWT validation (roles & groups) & gRPC guards
-├── store/             # SurrealDB 4+ store (spaces, policies, users, entities, health/shutdown)
-├── cedar/             # Cedar policy parsing, entity graph construction & evaluation
+├── auth/              # Admin Basic Auth, OAuth/OIDC JWT validation, ns-policy access gate & JWT eval
+├── store/             # SurrealDB 4+ store (spaces, kind-scoped policies, users, entities, health/shutdown)
+├── cedar/             # Cedar policy parsing, entity graph, ns-policy governance & JWT claim projection
 ├── authzen/           # OpenID AuthZEN 1.0 DTOs and batch/single evaluator
 ├── grpc/              # RRM & AuthZEN Tonic gRPC service implementations
 └── http/              # Axum HTTP router, auth & AuthZEN handlers
@@ -32,9 +32,9 @@ src/
 ```mermaid
 flowchart LR
     ReflectClient["gRPC Tooling\n(grpcurl / Postman / Buf)"] -->|"gRPC Reflection v1 & v1alpha\n(No Auth Required)"| GrpcServer["Tonic gRPC Server (rrm)"]
-    Admin["RRM Platform Admin"] -->|"Basic Auth or OAuth (admin_role)\nAdminService"| GrpcServer
-    AppAdmin["App Admin / Owner"] -->|"OAuth JWT (groups claim) or Admin Basic Auth\nPolicyService + EntityService"| GrpcServer
-    ClientApp["Client App / PEP"] -->|"OAuth JWT (groups/space claim) or Admin Basic Auth\nAuthorizationService + AuthZEN"| GrpcServer
+    Admin["RRM Platform Admin"] -->|"Basic Auth or OAuth (admin_role)\nAdminService + unrestricted space access"| GrpcServer
+    AppAdmin["App Admin / Owner"] -->|"OAuth JWT (governed by ns-policy)\nPolicyService + EntityService"| GrpcServer
+    ClientApp["Client App / PEP"] -->|"OAuth JWT (governed by ns-policy) or Admin\nAuthorizationService + AuthZEN"| GrpcServer
 
     Config["config/default.toml\n+ RRM__* env vars"] --> GrpcServer
     GrpcServer --> Store["SurrealDB Store\n(spaces, policies, users, entities)"]
@@ -42,14 +42,46 @@ flowchart LR
     Store -->|"Load Space Policies & Entities"| Engine
 ```
 
-### Authentication Model
+### Authentication & Dual-Policy Authorization Model
+
+Each space (RRM namespace) holds **two separate sets of named Cedar policies**, distinguished by `kind`:
+
+| Policy Kind | Protobuf Enum | Governs | Evaluated When |
+| :--- | :--- | :--- | :--- |
+| **`ns-policy`** | `POLICY_KIND_NAMESPACE` | Who may read/write `app` and `ns` policies, manage users/entities, and call `Authorize`/AuthZEN on the space | Before every space-scoped call from a **non-admin** OAuth JWT |
+| **`app-policy`** | `POLICY_KIND_APP` | What principals inside the external application may do | On `AuthorizationService/Authorize` and AuthZEN evaluation calls |
 
 | Surface | Authentication | Authorization Rule |
 | :--- | :--- | :--- |
 | **gRPC Server Reflection** (`grpc.reflection.v1` & `v1alpha`) | **None** | Public schema discovery (`list` / `describe`) |
 | **HTTP AuthZEN Discovery** (`/.well-known/authzen-configuration`) | **None** | Public RFC 8615 metadata |
-| **`rrm.v1.AdminService`** | **Admin Basic Auth** or **OAuth JWT** | Basic Auth `[auth.admin]`, or OAuth JWT containing `auth.oauth.admin_role` in `roles_claim` |
-| **Space-Scoped gRPC** (`PolicyService`, `EntityService`, `AuthorizationService`, `authzen.authorization.v1.AuthorizationService`) & **HTTP AuthZEN Evaluation** | **Admin Basic Auth** or **OAuth JWT** | Admin credentials / `admin_role` (all spaces), or OAuth JWT whose `groups_claim` contains the target `space_id` (respecting `space_group_prefix`) or whose `space_claim` matches `space_id` |
+| **JWT Eval Endpoint** (`GET/POST /auth/jwt/eval`, `rrm.v1.AuthorizationService/EvaluateJwt`) | **Admin Basic Auth** or **OAuth JWT** | Inspects the caller's validated token (or explicit `jwt`) and shows the exact Cedar principal, parents, auto-projected attributes, skipped claims, and optional per-action decisions |
+| **`rrm.v1.AdminService`** | **Admin Basic Auth** or **OAuth JWT** | Basic Auth `[auth.admin]`, or OAuth JWT containing `auth.oauth.admin_role` (default `"rrm-admin"`) in `roles_claim`. **Only Platform Admin may create spaces** (with initial `ns_policies` required, `app_policies` optional) or delete spaces |
+| **Space-Scoped gRPC** (`PolicyService`, `EntityService`, `AuthorizationService`, `authzen.authorization.v1.AuthorizationService`) & **HTTP AuthZEN Evaluation** | **Admin Basic Auth** or **OAuth JWT** | **Platform Admin** (`[auth.admin]` Basic Auth or OAuth `admin_role`) **always bypasses `ns-policy` and lockout checks**. Non-admin OAuth JWTs must have a non-empty `sub` claim and are authorized **solely by the space's `ns-policy`** (the legacy `groups contains space_id` rule has been removed) |
+
+> **Self-Lockout Protection (Non-Admins Only)**: Any mutation to `POLICY_KIND_NAMESPACE` policies (`UpsertPolicy`, `UploadPolicySet`, `DeletePolicy`) by a non-admin caller is simulated against the resulting policy set and rejected with `FAILED_PRECONDITION` (`409 Conflict` over HTTP) if it would revoke the caller's own `WriteNsPolicy` permission (including deleting the last `ns-policy`). Platform Admins (`[auth.admin]` or `admin_role`) always bypass this check and can freely replace or restore any space's `ns-policy`.
+
+#### Cedar Vocabulary for `ns-policy`
+
+`ns-policy` rules are evaluated in an isolated Cedar entity graph containing only the caller and the target namespace (never the app's stored users or entities):
+
+| Element | Cedar Value |
+| :--- | :--- |
+| **Principal** | `User::"<jwt sub>"` |
+| **Parents** | `Group::"<g>"` for every non-empty value in `groups_claim`, and `Role::"<r>"` for every non-empty value in `roles_claim` (raw values, no prefix stripping) |
+| **Attributes (auto-parsed)** | Every Cedar-compatible claim from the JWT payload (`bool`, `i64` -> `Long`, `string`, `array` -> `Set`, nested `object` -> `Record`). `sub`, `roles`, and `groups` are authoritatively populated from validated token / configured claim paths so raw top-level claims cannot spoof configured nested paths (e.g. `realm_access.roles`). Escape objects such as `{"__entity": ...}` in JWTs are always treated as plain records. Unsupported claims (`null`, floats) are skipped and reported by the JWT eval endpoint |
+| **Resource** | `Namespace::"<space_id>"` with attributes `name` and `description` |
+| **Actions** | `Action::"ReadAppPolicy"`, `Action::"WriteAppPolicy"`, `Action::"ReadNsPolicy"`, `Action::"WriteNsPolicy"`, `Action::"ReadEntities"`, `Action::"WriteEntities"`, `Action::"Authorize"` |
+
+| Operation | Required `ns-policy` Action |
+| :--- | :--- |
+| `PolicyService.GetPolicy` / `ListPolicies` | `ReadAppPolicy` or `ReadNsPolicy` (by `kind`) |
+| `PolicyService.UpsertPolicy` / `UploadPolicySet` / `DeletePolicy` | `WriteAppPolicy` or `WriteNsPolicy` (by `kind`) |
+| `EntityService.Get*` / `List*` | `ReadEntities` |
+| `EntityService.Upsert*` / `Delete*` | `WriteEntities` |
+| `AuthorizationService.Authorize`, AuthZEN gRPC & HTTP evaluations | `Authorize` |
+
+> **Space Enumeration Protection**: Non-admin callers querying a space that does not exist receive `PERMISSION_DENIED` (identical to an unauthorized space).
 
 ---
 
@@ -110,9 +142,9 @@ database = "authz"
 | `RRM_AUTH__OAUTH__AUDIENCE` | `auth.oauth.audience` | *(unset)* | Expected JWT `aud` claim |
 | `RRM_AUTH__OAUTH__ROLES_CLAIM` | `auth.oauth.roles_claim` | `roles` | JWT claim for role names (supports dot-paths such as `realm_access.roles`) |
 | `RRM_AUTH__OAUTH__ADMIN_ROLE` | `auth.oauth.admin_role` | `rrm-admin` | Role value granting platform admin access (`AdminService` & all spaces) |
-| `RRM_AUTH__OAUTH__GROUPS_CLAIM` | `auth.oauth.groups_claim` | `groups` | JWT claim listing spaces/groups the token may govern |
-| `RRM_AUTH__OAUTH__SPACE_GROUP_PREFIX` | `auth.oauth.space_group_prefix` | `""` | Optional prefix on group names (e.g. `"/rrm/"` or `"rrm-space:"`) |
-| `RRM_AUTH__OAUTH__SPACE_CLAIM` | `auth.oauth.space_claim` | `space_id` | Optional single-space JWT claim (fallback for single-tenant M2M tokens) |
+| `RRM_AUTH__OAUTH__GROUPS_CLAIM` | `auth.oauth.groups_claim` | `groups` | JWT claim projected as `Group::"..."` parents and `principal.groups` |
+| `RRM_AUTH__OAUTH__SPACE_GROUP_PREFIX` | `auth.oauth.space_group_prefix` | `""` | Optional prefix used only to **infer** an omitted `space_id` on AuthZEN requests (does not grant access or strip `Group::` parents) |
+| `RRM_AUTH__OAUTH__SPACE_CLAIM` | `auth.oauth.space_claim` | `space_id` | Optional single-space JWT claim used only to **infer** an omitted `space_id` on AuthZEN requests (does not grant access) |
 | `RRM_AUTH__OAUTH__SECRET_OR_PUBLIC_KEY` | `auth.oauth.secret_or_public_key` | *(unset)* | Optional static PEM public key or HMAC secret for offline JWT validation |
 | `RRM_SURREALDB__ENDPOINT` | `surrealdb.endpoint` | `memory` | SurrealDB connection (`memory`, `surrealkv://path/to/db`, `ws://host:8000`, `http://host:8000`, `grpc://host:8000`) |
 | `RRM_SURREALDB__NAMESPACE` | `surrealdb.namespace` | `rrm` | SurrealDB namespace |
@@ -212,13 +244,35 @@ ADMIN_BASIC=$(printf 'admin:local-dev-secret' | base64)
 ```
 
 #### Create a Space for an Application
+
+Creating a space requires at least one **`ns_policies`** entry (`POLICY_KIND_NAMESPACE`). **`app_policies`** (`POLICY_KIND_APP`) is optional.
+
 ```bash
 grpcurl -plaintext \
   -H "authorization: Basic ${ADMIN_BASIC}" \
   -d '{
     "space_id": "orders-app",
     "name": "Orders Service",
-    "description": "Authorization space for the Orders microservice"
+    "description": "Authorization space for the Orders microservice",
+    "ns_policies": [
+      {
+        "policy_id": "orders-admins-all",
+        "description": "Allow orders-admins group full control over this namespace",
+        "cedar_text": "permit(principal in Group::\"orders-admins\", action, resource);"
+      },
+      {
+        "policy_id": "orders-pep-authorize",
+        "description": "Allow orders-pep role to call Authorize/AuthZEN only",
+        "cedar_text": "permit(principal in Role::\"orders-pep\", action == Action::\"Authorize\", resource);"
+      }
+    ],
+    "app_policies": [
+      {
+        "policy_id": "owners-view-own-orders",
+        "description": "Order owners can view their own orders",
+        "cedar_text": "permit(principal, action == Action::\"view\", resource is Order) when { resource.owner == principal };"
+      }
+    ]
   }' \
   localhost:50051 rrm.v1.AdminService/CreateSpace
 ```
@@ -231,7 +285,35 @@ Example response:
     "name": "Orders Service",
     "description": "Authorization space for the Orders microservice",
     "createdAt": "1761865200"
-  }
+  },
+  "nsPolicies": [
+    {
+      "spaceId": "orders-app",
+      "policyId": "orders-admins-all",
+      "description": "Allow orders-admins group full control over this namespace",
+      "cedarText": "permit(principal in Group::\"orders-admins\", action, resource);",
+      "updatedAt": "1761865200",
+      "kind": "POLICY_KIND_NAMESPACE"
+    },
+    {
+      "spaceId": "orders-app",
+      "policyId": "orders-pep-authorize",
+      "description": "Allow orders-pep role to call Authorize/AuthZEN only",
+      "cedarText": "permit(principal in Role::\"orders-pep\", action == Action::\"Authorize\", resource);",
+      "updatedAt": "1761865200",
+      "kind": "POLICY_KIND_NAMESPACE"
+    }
+  ],
+  "appPolicies": [
+    {
+      "spaceId": "orders-app",
+      "policyId": "owners-view-own-orders",
+      "description": "Order owners can view their own orders",
+      "cedarText": "permit(principal, action == Action::\"view\", resource is Order) when { resource.owner == principal };",
+      "updatedAt": "1761865200",
+      "kind": "POLICY_KIND_APP"
+    }
+  ]
 }
 ```
 
@@ -265,19 +347,21 @@ grpcurl -plaintext \
 
 Space-scoped gRPC services (`PolicyService`, `EntityService`, `AuthorizationService`, and `authzen.authorization.v1.AuthorizationService`) authenticate callers via the `authorization` metadata header using either:
 - **OAuth 2.0 / OIDC JWT** (`-H "authorization: Bearer <OAUTH_JWT>"`):
-  - The caller can govern or evaluate against `space_id` if the JWT's `groups` claim (`auth.oauth.groups_claim`) contains `<space_group_prefix><space_id>` (exact match), OR if the JWT's `space_claim` equals `space_id`, OR if the JWT holds `auth.oauth.admin_role`.
-  - Example JWT payload for governing `orders-app`:
+  - The caller is projected into `User::"<sub>"` with `Group::"..."` / `Role::"..."` parents and all Cedar-compatible JWT claims as attributes.
+  - Access is granted solely if the space's **`ns-policy`** (`POLICY_KIND_NAMESPACE`) permits the requested `Action::"..."` on `Namespace::"<space_id>"` — or if the JWT holds `auth.oauth.admin_role` (default `"rrm-admin"`).
+  - Example JWT payload for an app-admin governing `orders-app`:
     ```json
     {
       "sub": "alice",
       "iss": "https://idp.example.com/realms/master",
       "aud": "rrm",
-      "groups": ["orders-app"],
+      "groups": ["orders-admins"],
+      "department": "logistics",
       "exp": 1900000000
     }
     ```
 - **Admin Basic Auth** (`-H "authorization: Basic ${ADMIN_BASIC}"`):
-  - Works even when `auth.oauth.enabled = false` for local development, testing, or platform administration across any space.
+  - Works even when `auth.oauth.enabled = false` and **always bypasses `ns-policy` and lockout checks** across every space.
 
 The examples below use `-H "authorization: Bearer <OAUTH_JWT>"` (substitute `-H "authorization: Basic ${ADMIN_BASIC}"` when running without an IdP).
 
@@ -285,14 +369,19 @@ The examples below use `-H "authorization: Bearer <OAUTH_JWT>"` (substitute `-H 
 
 ### 1. Uploading and Managing Cedar Policies (`PolicyService`)
 
-All Cedar policies are validated for syntax errors before being stored in SurrealDB.
+Every `PolicyService` request requires a **`kind`** field:
+- `"POLICY_KIND_APP"` — application authorization policies evaluated by `Authorize` and AuthZEN.
+- `"POLICY_KIND_NAMESPACE"` — namespace governance policies controlling who may manage or evaluate the space.
 
-#### Upload a Single Policy (`UpsertPolicy`)
+`POLICY_KIND_UNSPECIFIED` is rejected with `INVALID_ARGUMENT`. All Cedar policies are validated for syntax errors before being stored in SurrealDB, and the same `policy_id` may exist independently in both kinds.
+
+#### Upload a Single App Policy (`UpsertPolicy`)
 ```bash
 grpcurl -plaintext \
   -H "authorization: Bearer <OAUTH_JWT>" \
   -d '{
     "space_id": "orders-app",
+    "kind": "POLICY_KIND_APP",
     "policy_id": "managers-approve-dept-orders",
     "description": "Managers can approve orders in their own department up to their approval limit",
     "cedar_text": "permit(principal in Role::\"manager\", action == Action::\"approve\", resource is Order) when { principal.department == resource.department && resource.amount <= principal.approval_limit };"
@@ -301,12 +390,13 @@ grpcurl -plaintext \
 ```
 
 #### Bulk Upload / Replace Policy Set (`UploadPolicySet`)
-Set `"replace_existing": true` to atomically replace all existing policies in your space, or `false` to upsert alongside existing policies:
+Set `"replace_existing": true` to atomically replace all existing policies **of the specified `kind`** in your space, or `false` to upsert alongside existing policies of that kind:
 ```bash
 grpcurl -plaintext \
   -H "authorization: Bearer <OAUTH_JWT>" \
   -d '{
     "space_id": "orders-app",
+    "kind": "POLICY_KIND_APP",
     "replace_existing": true,
     "policies": [
       {
@@ -329,18 +419,39 @@ grpcurl -plaintext \
   localhost:50051 rrm.v1.PolicyService/UploadPolicySet
 ```
 
-#### List or Delete Policies
+#### Manage Namespace Governance Policies (`POLICY_KIND_NAMESPACE`)
 ```bash
-# List all policies in your space
+# List ns-policies in your space (requires ReadNsPolicy or Platform Admin)
 grpcurl -plaintext \
   -H "authorization: Bearer <OAUTH_JWT>" \
-  -d '{"space_id": "orders-app"}' \
+  -d '{"space_id": "orders-app", "kind": "POLICY_KIND_NAMESPACE"}' \
   localhost:50051 rrm.v1.PolicyService/ListPolicies
 
-# Delete a specific policy
+# Grant auditors read-only access to app-policies based on an auto-parsed JWT claim
 grpcurl -plaintext \
   -H "authorization: Bearer <OAUTH_JWT>" \
-  -d '{"space_id": "orders-app", "policy_id": "forbid-frozen-orders"}' \
+  -d '{
+    "space_id": "orders-app",
+    "kind": "POLICY_KIND_NAMESPACE",
+    "policy_id": "auditors-read-app-policies",
+    "description": "Auditing department can read app policies",
+    "cedar_text": "permit(principal, action == Action::\"ReadAppPolicy\", resource) when { principal.department == \"auditing\" };"
+  }' \
+  localhost:50051 rrm.v1.PolicyService/UpsertPolicy
+```
+
+#### List or Delete App Policies
+```bash
+# List all app policies in your space
+grpcurl -plaintext \
+  -H "authorization: Bearer <OAUTH_JWT>" \
+  -d '{"space_id": "orders-app", "kind": "POLICY_KIND_APP"}' \
+  localhost:50051 rrm.v1.PolicyService/ListPolicies
+
+# Delete a specific app policy
+grpcurl -plaintext \
+  -H "authorization: Bearer <OAUTH_JWT>" \
+  -d '{"space_id": "orders-app", "kind": "POLICY_KIND_APP", "policy_id": "forbid-frozen-orders"}' \
   localhost:50051 rrm.v1.PolicyService/DeletePolicy
 ```
 
@@ -446,6 +557,8 @@ You can also pass transient `additional_entities` directly in `AuthorizeRequest`
 | `POST` | `/spaces/{space_id}/access/v1/evaluation` | Basic / OAuth | Explicit space-scoped single evaluation |
 | `POST` | `/access/v1/evaluations` | Basic / OAuth | Batch evaluates multiple access requests in a single round-trip |
 | `POST` | `/spaces/{space_id}/access/v1/evaluations` | Basic / OAuth | Explicit space-scoped batch evaluations |
+| `GET` | `/auth/jwt/eval` | Basic / OAuth | Auto-parses `Authorization` header (and optional `?space_id=`) to inspect projected Cedar data and live `ns-policy` decisions |
+| `POST` | `/auth/jwt/eval` | Basic / OAuth | Same, with optional JSON body `{ "jwt"?, "space_id"?, "ns_policies"? }` for explicit JWT validation or draft `ns-policy` dry-runs |
 | `gRPC` | `authzen.authorization.v1.AuthorizationService` | Basic / OAuth | Canonical AuthZEN Protocol Buffers / gRPC service |
 
 ---
@@ -474,13 +587,13 @@ issuer = "https://idp.example.com/realms/master"
 jwks_url = "https://idp.example.com/realms/master/protocol/openid-connect/certs"
 audience = "rrm"
 roles_claim = "roles"              # supports nested paths like "realm_access.roles"
-admin_role = "rrm-admin"           # grants AdminService & cross-space access
-groups_claim = "groups"            # spaces this token may govern / evaluate
-space_group_prefix = ""            # optional prefix, e.g. "/rrm/" for Keycloak group paths
-space_claim = "space_id"           # optional single-space claim for M2M tokens
+admin_role = "rrm-admin"           # grants AdminService & unrestricted cross-space bypass
+groups_claim = "groups"            # projected as Group::"..." parents and principal.groups
+space_group_prefix = ""            # optional prefix only for inferring omitted space_id on AuthZEN calls
+space_claim = "space_id"           # optional claim only for inferring omitted space_id on AuthZEN calls
 # secret_or_public_key = "-----BEGIN PUBLIC KEY...-----" # optional static key for testing
 ```
-When enabled, `rrm` validates incoming `Authorization: Bearer <jwt>` tokens against the IdP's JWKS (or static key) and verifies that the caller is authorized for the target space via `groups_claim`, `space_claim`, or `admin_role`. Admin Basic Auth remains available alongside OAuth.
+When enabled, `rrm` validates incoming `Authorization: Bearer <jwt>` tokens against the IdP's JWKS (or static key), auto-projects all Cedar-compatible claims using the configured claim paths, and authorizes space-scoped requests via the space's `ns-policy` (or `admin_role`). Admin Basic Auth remains available alongside OAuth.
 
 ---
 
@@ -649,6 +762,84 @@ grpcurl -plaintext \
     "resource": {"type": "Document", "id": "doc-public"}
   }' \
   localhost:50051 authzen.authorization.v1.AuthorizationService/AccessEvaluation
+```
+
+---
+
+### JWT Eval Endpoint (Inspect Auto-Parsed Claims & Test `ns-policy`)
+
+Use the JWT Eval endpoint over HTTP (`GET`/`POST /auth/jwt/eval`) or gRPC (`rrm.v1.AuthorizationService/EvaluateJwt`) to see the exact `principal`, `parents`, Cedar-projected `attributes`, and `skipped_claims` that `rrm` automatically extracts from a JWT — and optionally evaluate all 7 namespace actions against a live space or draft `ns_policies`.
+
+If `jwt` is omitted in the request body, `rrm` automatically parses the `Authorization` header.
+
+#### HTTP `GET /auth/jwt/eval` (auto-parse Bearer JWT + evaluate against a space)
+```bash
+curl -s "http://localhost:8080/auth/jwt/eval?space_id=orders-app" \
+  -H "Authorization: Bearer <OAUTH_JWT>" | jq .
+```
+
+#### HTTP `POST /auth/jwt/eval` (dry-run draft `ns_policies` against a JWT)
+```bash
+curl -s -X POST http://localhost:8080/auth/jwt/eval \
+  -H "Authorization: Bearer <OAUTH_JWT>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "space_id": "orders-app",
+    "ns_policies": [
+      {
+        "policy_id": "auditors-read-app",
+        "cedar_text": "permit(principal, action == Action::\"ReadAppPolicy\", resource) when { principal.department == \"auditing\" };"
+      }
+    ]
+  }' | jq .
+```
+
+Example response (`200 OK`):
+```json
+{
+  "caller_type": "oauth",
+  "is_admin": false,
+  "principal": { "entity_type": "User", "entity_id": "alice" },
+  "parents": [{ "entity_type": "Group", "entity_id": "orders-admins" }],
+  "attributes": {
+    "sub": "alice",
+    "iss": "https://idp.example.com/realms/master",
+    "aud": "rrm",
+    "exp": 1900000000,
+    "groups": ["orders-admins"],
+    "roles": [],
+    "department": "auditing"
+  },
+  "skipped_claims": [],
+  "inferred_space_id": "orders-admins",
+  "available_actions": [
+    "ReadAppPolicy",
+    "WriteAppPolicy",
+    "ReadNsPolicy",
+    "WriteNsPolicy",
+    "ReadEntities",
+    "WriteEntities",
+    "Authorize"
+  ],
+  "action_evaluations": [
+    {
+      "action": "ReadAppPolicy",
+      "allowed": true,
+      "determining_policies": ["auditors-read-app"],
+      "errors": []
+    }
+  ],
+  "warnings": []
+}
+```
+> **Security Note**: When evaluating against a live space without `ReadNsPolicy` permission (or if the space does not exist), non-admin callers see `allowed: false` with empty `determining_policies` so space existence and internal policy IDs are never leaked.
+
+#### gRPC `rrm.v1.AuthorizationService/EvaluateJwt`
+```bash
+grpcurl -plaintext \
+  -H "authorization: Bearer <OAUTH_JWT>" \
+  -d '{"space_id": "orders-app"}' \
+  localhost:50051 rrm.v1.AuthorizationService/EvaluateJwt
 ```
 
 ---

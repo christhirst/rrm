@@ -1,3 +1,4 @@
+mod access;
 mod grpc;
 mod oauth;
 
@@ -10,6 +11,10 @@ use subtle::ConstantTimeEq;
 
 use crate::error::AppError;
 
+pub use access::{
+    AuthorizedCaller, JwtActionEval, JwtEvalResult, SpaceAccess, authorize_space_action,
+    evaluate_jwt_inspection,
+};
 pub use grpc::{metadata_str, verify_admin, verify_authzen_grpc_space, verify_space_access};
 pub use oauth::{OAuthClaims, OAuthValidator};
 

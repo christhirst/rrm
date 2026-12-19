@@ -18,12 +18,25 @@ message Space {
   string created_at = 4;
 }
 
+enum PolicyKind {
+  POLICY_KIND_UNSPECIFIED = 0;
+  POLICY_KIND_APP = 1;
+  POLICY_KIND_NAMESPACE = 2;
+}
+
+message PolicyInput {
+  string policy_id = 1;
+  string description = 2;
+  string cedar_text = 3;
+}
+
 message PolicyRecord {
   string space_id = 1;
   string policy_id = 2;
   string description = 3;
   string cedar_text = 4;
   string updated_at = 5;
+  PolicyKind kind = 6;
 }
 
 message UserRecord {
@@ -59,12 +72,16 @@ message CreateSpaceRequest {
   string space_id = 1;
   string name = 2;
   string description = 3;
+  repeated PolicyInput ns_policies = 4;
+  repeated PolicyInput app_policies = 5;
 }
 
 message CreateSpaceResponse {
   Space space = 1;
   reserved 2;
   reserved "api_token";
+  repeated PolicyRecord ns_policies = 3;
+  repeated PolicyRecord app_policies = 4;
 }
 
 message GetSpaceRequest {
@@ -90,7 +107,7 @@ message DeleteSpaceResponse {
 }
 
 // ============================================================================
-// PolicyService (App Admin - requires OAuth JWT with space group/claim or Admin Basic Auth)
+// PolicyService (governed by the space's ns-policy, or Platform Admin)
 // ============================================================================
 
 service PolicyService {
@@ -101,17 +118,12 @@ service PolicyService {
   rpc DeletePolicy(DeletePolicyRequest) returns (DeletePolicyResponse);
 }
 
-message PolicyInput {
-  string policy_id = 1;
-  string description = 2;
-  string cedar_text = 3;
-}
-
 message UpsertPolicyRequest {
   string space_id = 1;
   string policy_id = 2;
   string description = 3;
   string cedar_text = 4;
+  PolicyKind kind = 5;
 }
 
 message UpsertPolicyResponse {
@@ -122,6 +134,7 @@ message UploadPolicySetRequest {
   string space_id = 1;
   repeated PolicyInput policies = 2;
   bool replace_existing = 3;
+  PolicyKind kind = 4;
 }
 
 message UploadPolicySetResponse {
@@ -131,6 +144,7 @@ message UploadPolicySetResponse {
 message GetPolicyRequest {
   string space_id = 1;
   string policy_id = 2;
+  PolicyKind kind = 3;
 }
 
 message GetPolicyResponse {
@@ -139,6 +153,7 @@ message GetPolicyResponse {
 
 message ListPoliciesRequest {
   string space_id = 1;
+  PolicyKind kind = 2;
 }
 
 message ListPoliciesResponse {
@@ -148,6 +163,7 @@ message ListPoliciesResponse {
 message DeletePolicyRequest {
   string space_id = 1;
   string policy_id = 2;
+  PolicyKind kind = 3;
 }
 
 message DeletePolicyResponse {
@@ -253,6 +269,7 @@ message DeleteEntityResponse {
 
 service AuthorizationService {
   rpc Authorize(AuthorizeRequest) returns (AuthorizeResponse);
+  rpc EvaluateJwt(EvaluateJwtRequest) returns (EvaluateJwtResponse);
 }
 
 enum AuthDecision {
@@ -275,4 +292,40 @@ message AuthorizeResponse {
   AuthDecision decision = 2;
   repeated string determining_policies = 3;
   repeated string errors = 4;
+}
+
+message EvaluateJwtRequest {
+  // Optional: if provided (without ns_policies), evaluates against this space's stored ns-policies.
+  // If provided together with ns_policies, used as the Namespace::<space_id> resource for dry-run.
+  string space_id = 1;
+  // Optional: raw JWT string to validate and inspect. If empty, automatically uses the
+  // Authorization header from gRPC metadata (Bearer JWT or Admin Basic Auth).
+  string jwt = 2;
+  // Optional: candidate ns-policies to dry-run against the parsed JWT.
+  repeated PolicyInput ns_policies = 3;
+}
+
+message SkippedClaim {
+  string claim = 1;
+  string reason = 2;
+}
+
+message ActionEvaluation {
+  string action = 1;
+  bool allowed = 2;
+  repeated string determining_policies = 3;
+  repeated string errors = 4;
+}
+
+message EvaluateJwtResponse {
+  string caller_type = 1; // "oauth" or "admin_basic"
+  bool is_admin = 2;
+  EntityUidMsg principal = 3; // User::"<sub>" when OAuth JWT has sub
+  repeated EntityUidMsg parents = 4; // Group::"..." and Role::"..."
+  string attributes_json = 5; // Exact JSON object of Cedar-projected principal attributes
+  repeated SkippedClaim skipped_claims = 6;
+  string inferred_space_id = 7;
+  repeated string available_actions = 8; // All 7 NsAction names
+  repeated ActionEvaluation action_evaluations = 9;
+  repeated string warnings = 10; // e.g. missing 'sub' claim
 }

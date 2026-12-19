@@ -48,5 +48,10 @@ pub fn create_http_router(state: HttpAppState) -> Router {
             "/spaces/{space_id}/access/v1/evaluations",
             post(handlers::post_space_batch_evaluations),
         )
+        // JWT Inspection & Namespace Policy Evaluation
+        .route(
+            "/auth/jwt/eval",
+            get(handlers::get_jwt_eval).post(handlers::post_jwt_eval),
+        )
         .with_state(Arc::new(state))
 }

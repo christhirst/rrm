@@ -15,7 +15,8 @@ use rrm::authzen_pb::{
 use rrm::config::{OAuthConfig, SurrealDbConfig};
 use rrm::grpc::{AuthzenGrpcService, json_to_prost_struct};
 use rrm::http::{HttpAppState, create_http_router};
-use rrm::store::Store;
+use rrm::models::PolicyKind;
+use rrm::store::{PolicyUpsert, Store};
 
 const TEST_ADMIN_USER: &str = "admin";
 const TEST_ADMIN_PASS: &str = "test-admin-secret-pass";
@@ -64,10 +65,28 @@ async fn setup_test_server(oauth_config: OAuthConfig) -> TestContext {
     .await
     .expect("in-memory surrealdb should connect");
 
-    // 1. Create a space
+    // 1. Create a space with initial ns-policy granting the test group and M2M client Authorize access
     let space_id = "test-space".to_string();
+    let ns_policies = [
+        PolicyUpsert {
+            policy_id: "ns-group-access",
+            description: "Permit test-space group",
+            cedar_text: r#"permit(principal in Group::"test-space", action, resource);"#,
+        },
+        PolicyUpsert {
+            policy_id: "ns-m2m-authorize",
+            description: "Permit m2m-client Authorize",
+            cedar_text: r#"permit(principal == User::"m2m-client", action == Action::"Authorize", resource);"#,
+        },
+    ];
     store
-        .create_space(&space_id, "Test Space", "Space for AuthZEN testing")
+        .create_space(
+            &space_id,
+            "Test Space",
+            "Space for AuthZEN testing",
+            &ns_policies,
+            &[],
+        )
         .await
         .expect("space creation should succeed");
 
@@ -76,6 +95,7 @@ async fn setup_test_server(oauth_config: OAuthConfig) -> TestContext {
     store
         .upsert_policy(
             &space_id,
+            PolicyKind::App,
             "policy-read-docs",
             "Permit read on Document unless top-secret",
             r#"permit(
@@ -93,6 +113,7 @@ async fn setup_test_server(oauth_config: OAuthConfig) -> TestContext {
     store
         .upsert_policy(
             &space_id,
+            PolicyKind::App,
             "policy-delete-admin",
             "Permit delete only for admin role",
             r#"permit(
@@ -729,4 +750,146 @@ async fn test_authzen_grpc_oauth_groups_authorization() {
         .await
         .expect_err("wrong-group JWT must be denied");
     assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+}
+
+#[tokio::test]
+async fn test_http_jwt_eval_endpoint() {
+    let ctx = setup_test_server(test_oauth_config()).await;
+    let client = reqwest::Client::new();
+
+    let jwt = mint_jwt(&json!({
+        "sub": "alice",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-service",
+        "exp": 2_000_000_000u64,
+        "groups": [ctx.space_id],
+        "department": "platform",
+        "ratio": 1.5
+    }));
+    let outsider_jwt = mint_jwt(&json!({
+        "sub": "eve",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-service",
+        "exp": 2_000_000_000u64,
+        "groups": ["other"]
+    }));
+    let admin_jwt = mint_jwt(&json!({
+        "sub": "root-admin",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-service",
+        "exp": 2_000_000_000u64,
+        "roles": ["rrm-admin"]
+    }));
+
+    // 1. GET /auth/jwt/eval auto-parses Authorization: Bearer <jwt>
+    let resp = client
+        .get(format!("{}/auth/jwt/eval", ctx.http_base_url))
+        .header("Authorization", format!("Bearer {jwt}"))
+        .send()
+        .await
+        .expect("GET /auth/jwt/eval");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.expect("json");
+    assert_eq!(body["caller_type"], "oauth");
+    assert_eq!(body["is_admin"], false);
+    assert_eq!(body["principal"]["entity_id"], "alice");
+    assert_eq!(body["attributes"]["department"], "platform");
+    assert_eq!(body["inferred_space_id"], ctx.space_id);
+    assert_eq!(body["available_actions"].as_array().unwrap().len(), 7);
+    assert_eq!(body["skipped_claims"][0]["claim"], "ratio");
+
+    // 2. GET /auth/jwt/eval?space_id=... evaluates live space ns-policies
+    let live_resp = client
+        .get(format!(
+            "{}/auth/jwt/eval?space_id={}",
+            ctx.http_base_url, ctx.space_id
+        ))
+        .header("Authorization", format!("Bearer {jwt}"))
+        .send()
+        .await
+        .expect("GET live eval");
+    assert_eq!(live_resp.status(), StatusCode::OK);
+    let live_body: serde_json::Value = live_resp.json().await.expect("json");
+    assert!(
+        live_body["action_evaluations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["allowed"] == true)
+    );
+
+    // 3. Outsider querying missing space gets all false (no enumeration)
+    let missing_resp = client
+        .get(format!(
+            "{}/auth/jwt/eval?space_id=does-not-exist",
+            ctx.http_base_url
+        ))
+        .header("Authorization", format!("Bearer {outsider_jwt}"))
+        .send()
+        .await
+        .expect("GET missing space eval");
+    assert_eq!(missing_resp.status(), StatusCode::OK);
+    let missing_body: serde_json::Value = missing_resp.json().await.expect("json");
+    assert!(
+        missing_body["action_evaluations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["allowed"] == false)
+    );
+
+    // 4. POST /auth/jwt/eval with empty body auto-parses header
+    let empty_post = client
+        .post(format!("{}/auth/jwt/eval", ctx.http_base_url))
+        .header("Authorization", format!("Bearer {admin_jwt}"))
+        .send()
+        .await
+        .expect("POST empty body");
+    assert_eq!(empty_post.status(), StatusCode::OK);
+    let admin_body: serde_json::Value = empty_post.json().await.expect("json");
+    assert_eq!(admin_body["is_admin"], true);
+
+    // 5. POST /auth/jwt/eval with explicit jwt + draft ns_policies dry-run
+    let dry_resp = client
+        .post(format!("{}/auth/jwt/eval", ctx.http_base_url))
+        .header("Authorization", admin_basic_header())
+        .json(&json!({
+            "jwt": jwt,
+            "space_id": "sandbox",
+            "ns_policies": [
+                {
+                    "policy_id": "dept-read",
+                    "cedar_text": "permit(principal, action == Action::\"ReadEntities\", resource) when { principal.department == \"platform\" };"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("POST dry-run");
+    assert_eq!(dry_resp.status(), StatusCode::OK);
+    let dry_body: serde_json::Value = dry_resp.json().await.expect("json");
+    let evals = dry_body["action_evaluations"].as_array().unwrap();
+    let read_entities = evals
+        .iter()
+        .find(|e| e["action"] == "ReadEntities")
+        .unwrap();
+    assert_eq!(read_entities["allowed"], true);
+    assert_eq!(read_entities["determining_policies"], json!(["dept-read"]));
+    let write_ns = evals
+        .iter()
+        .find(|e| e["action"] == "WriteNsPolicy")
+        .unwrap();
+    assert_eq!(write_ns["allowed"], false);
+
+    // 6. Basic Auth admin self-inspection
+    let basic_resp = client
+        .get(format!("{}/auth/jwt/eval", ctx.http_base_url))
+        .header("Authorization", admin_basic_header())
+        .send()
+        .await
+        .expect("GET basic admin");
+    assert_eq!(basic_resp.status(), StatusCode::OK);
+    let basic_body: serde_json::Value = basic_resp.json().await.expect("json");
+    assert_eq!(basic_body["caller_type"], "admin_basic");
+    assert_eq!(basic_body["is_admin"], true);
 }

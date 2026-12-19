@@ -25,6 +25,9 @@ pub enum AppError {
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
 
+    #[error("Failed precondition: {0}")]
+    FailedPrecondition(String),
+
     #[error("Cedar policy error: {0}")]
     CedarPolicy(String),
 
@@ -52,6 +55,10 @@ impl AppError {
         Self::PermissionDenied(msg.into())
     }
 
+    pub fn failed_precondition(msg: impl Into<String>) -> Self {
+        Self::FailedPrecondition(msg.into())
+    }
+
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::Internal(msg.into())
     }
@@ -65,6 +72,7 @@ impl AppError {
             | Self::InvalidArgument(m)
             | Self::Unauthenticated(m)
             | Self::PermissionDenied(m)
+            | Self::FailedPrecondition(m)
             | Self::CedarPolicy(m) => m,
             Self::Database(m) | Self::Internal(m) => {
                 tracing::error!(error = %m, "request failed with server error");
@@ -88,6 +96,7 @@ impl From<AppError> for Status {
             AppError::InvalidArgument(_) | AppError::CedarPolicy(_) => tonic::Code::InvalidArgument,
             AppError::Unauthenticated(_) => tonic::Code::Unauthenticated,
             AppError::PermissionDenied(_) => tonic::Code::PermissionDenied,
+            AppError::FailedPrecondition(_) => tonic::Code::FailedPrecondition,
             AppError::Database(_) | AppError::Internal(_) => tonic::Code::Internal,
         };
         Self::new(code, err.into_public_message())
@@ -101,7 +110,7 @@ impl IntoResponse for AppError {
             Self::Unauthenticated(_) => StatusCode::UNAUTHORIZED,
             Self::PermissionDenied(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::AlreadyExists(_) => StatusCode::CONFLICT,
+            Self::AlreadyExists(_) | Self::FailedPrecondition(_) => StatusCode::CONFLICT,
             Self::CedarPolicy(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Database(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };

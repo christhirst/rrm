@@ -1,11 +1,15 @@
+use std::collections::HashSet;
+
 use cedar_policy::Decision;
 use tonic::{Request, Response, Status};
 
-use crate::cedar::{EvaluationInput, evaluate_authorization};
+use crate::auth::{AUTHORIZATION_HEADER, evaluate_jwt_inspection, metadata_str};
+use crate::cedar::{EvaluationInput, evaluate_authorization, validate_and_parse_policy};
 use crate::error::AppError;
-use crate::models::StoredEntity;
+use crate::models::{PolicyKind, StoredEntity, StoredPolicy};
 use crate::pb::{
-    AuthDecision, AuthorizeRequest, AuthorizeResponse,
+    ActionEvaluation, AuthDecision, AuthorizeRequest, AuthorizeResponse, EvaluateJwtRequest,
+    EvaluateJwtResponse, SkippedClaim as PbSkippedClaim,
     authorization_service_server::AuthorizationService,
 };
 
@@ -17,7 +21,7 @@ impl AuthorizationService for RrmService {
         &self,
         request: Request<AuthorizeRequest>,
     ) -> Result<Response<AuthorizeResponse>, Status> {
-        let req = self.space_request(request).await?;
+        let (req, _access) = self.space_request(request).await?;
 
         let principal = Self::extract_uid_msg(req.principal, "principal")?;
         let action = Self::extract_uid_msg(req.action, "action")?;
@@ -64,6 +68,85 @@ impl AuthorizationService for RrmService {
             decision,
             determining_policies: outcome.determining_policies,
             errors: outcome.errors,
+        }))
+    }
+
+    async fn evaluate_jwt(
+        &self,
+        request: Request<EvaluateJwtRequest>,
+    ) -> Result<Response<EvaluateJwtResponse>, Status> {
+        let (meta, _, req) = request.into_parts();
+
+        let target_space = (!req.space_id.trim().is_empty()).then_some(req.space_id.trim());
+        let explicit_jwt = (!req.jwt.trim().is_empty()).then_some(req.jwt.trim());
+
+        let draft_policies = if req.ns_policies.is_empty() {
+            None
+        } else {
+            let mut seen = HashSet::with_capacity(req.ns_policies.len());
+            let mut parsed = Vec::with_capacity(req.ns_policies.len());
+            for item in &req.ns_policies {
+                let _ = validate_and_parse_policy(&item.policy_id, &item.cedar_text)?;
+                if !seen.insert(item.policy_id.as_str()) {
+                    return Err(AppError::invalid(format!(
+                        "Duplicate policy_id '{}' in ns_policies",
+                        item.policy_id
+                    ))
+                    .into());
+                }
+                parsed.push(StoredPolicy {
+                    space_id: target_space.unwrap_or("example").to_string(),
+                    kind: PolicyKind::Namespace.as_str().to_string(),
+                    policy_id: item.policy_id.clone(),
+                    description: item.description.clone(),
+                    cedar_text: item.cedar_text.clone(),
+                    updated_at: String::new(),
+                });
+            }
+            Some(parsed)
+        };
+
+        let result = evaluate_jwt_inspection(
+            metadata_str(&meta, AUTHORIZATION_HEADER),
+            explicit_jwt,
+            target_space,
+            draft_policies.as_deref(),
+            &self.store,
+            &self.admin,
+            &self.oauth,
+        )
+        .await?;
+
+        let attributes_json = serde_json::to_string(&result.attributes)
+            .map_err(|e| AppError::internal(format!("Failed to serialize attributes: {e}")))?;
+
+        Ok(Response::new(EvaluateJwtResponse {
+            caller_type: result.caller_type,
+            is_admin: result.is_admin,
+            principal: result.principal.map(Into::into),
+            parents: result.parents.into_iter().map(Into::into).collect(),
+            attributes_json,
+            skipped_claims: result
+                .skipped_claims
+                .into_iter()
+                .map(|s| PbSkippedClaim {
+                    claim: s.claim,
+                    reason: s.reason,
+                })
+                .collect(),
+            inferred_space_id: result.inferred_space_id.unwrap_or_default(),
+            available_actions: result.available_actions,
+            action_evaluations: result
+                .action_evaluations
+                .into_iter()
+                .map(|e| ActionEvaluation {
+                    action: e.action,
+                    allowed: e.allowed,
+                    determining_policies: e.determining_policies,
+                    errors: e.errors,
+                })
+                .collect(),
+            warnings: result.warnings,
         }))
     }
 }

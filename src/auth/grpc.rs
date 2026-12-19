@@ -1,12 +1,12 @@
 use tonic::metadata::MetadataMap;
 
+use crate::cedar::NsAction;
 use crate::error::AppError;
-use crate::models::SpaceRecord;
 use crate::store::Store;
 
 use super::{
     AUTHORIZATION_HEADER, AdminCredentials, AuthenticatedCaller, OAuthValidator, SPACE_ID_HEADER,
-    authenticate_authorization_header,
+    SpaceAccess, authenticate_authorization_header, authorize_space_action,
 };
 
 /// Returns an ASCII metadata value as `&str`, if present and valid.
@@ -42,22 +42,21 @@ pub async fn verify_admin(
     }
 }
 
-/// Verifies that the caller is authenticated (Admin Basic Auth or OAuth JWT),
-/// is authorized to access `space_id` (admin role, `groups` membership, or `space_claim`),
-/// and that the space exists in `SurrealDB`.
+/// Verifies that the caller is authenticated (Admin Basic Auth or OAuth JWT) and
+/// permitted to perform `action` on `space_id` (Platform Admin bypass, or `ns-policy` permit).
 pub async fn verify_space_access(
     metadata: &MetadataMap,
     store: &Store,
     admin: &AdminCredentials,
     oauth: &OAuthValidator,
     space_id: &str,
-) -> Result<SpaceRecord, AppError> {
+    action: NsAction,
+) -> Result<SpaceAccess, AppError> {
     if space_id.trim().is_empty() {
         return Err(AppError::invalid("space_id cannot be empty"));
     }
 
-    // Authenticate and authorize BEFORE hitting SurrealDB so unauthenticated
-    // callers cannot enumerate existing spaces.
+    // Authenticate BEFORE hitting SurrealDB so unauthenticated callers cannot enumerate spaces.
     let caller = authenticate_authorization_header(
         metadata_str(metadata, AUTHORIZATION_HEADER),
         admin,
@@ -65,20 +64,13 @@ pub async fn verify_space_access(
     )
     .await?;
 
-    if let AuthenticatedCaller::OAuth(claims) = caller
-        && !oauth.can_access_space(&claims, space_id)
-    {
-        return Err(AppError::permission_denied(format!(
-            "OAuth token is not authorized for space '{space_id}'"
-        )));
-    }
-
-    store.get_space(space_id).await
+    authorize_space_action(caller, store, oauth, space_id, action).await
 }
 
 /// Authenticates an `AuthZEN` gRPC caller (Admin Basic Auth or OAuth JWT),
 /// resolves the target `space_id` (request field, `x-space-id` metadata, or unambiguous
-/// single space from JWT claims), authorizes access, and confirms the space exists.
+/// single space from JWT claims), and authorizes `NsAction::Authorize` via Platform Admin
+/// bypass or the space's `ns-policy`.
 pub async fn verify_authzen_grpc_space(
     metadata: &MetadataMap,
     store: &Store,
@@ -101,31 +93,22 @@ pub async fn verify_authzen_grpc_space(
                 .filter(|s| !s.is_empty())
         });
 
-    let space_id = match caller {
+    let space_id = match &caller {
         AuthenticatedCaller::Admin => explicit_space
             .ok_or_else(|| {
                 AppError::invalid("space_id is required in request or 'x-space-id' metadata")
             })?
             .to_string(),
-        AuthenticatedCaller::OAuth(claims) => {
-            let sid = explicit_space
-                .map(str::to_owned)
-                .or_else(|| oauth.infer_single_space(&claims))
-                .ok_or_else(|| {
-                    AppError::invalid(
-                        "space_id is required in request, 'x-space-id' metadata, or unambiguously in token claims",
-                    )
-                })?;
-
-            if !oauth.can_access_space(&claims, &sid) {
-                return Err(AppError::permission_denied(format!(
-                    "OAuth token is not authorized for space '{sid}'"
-                )));
-            }
-            sid
-        }
+        AuthenticatedCaller::OAuth(claims) => explicit_space
+            .map(str::to_owned)
+            .or_else(|| oauth.infer_single_space(claims))
+            .ok_or_else(|| {
+                AppError::invalid(
+                    "space_id is required in request, 'x-space-id' metadata, or unambiguously in token claims",
+                )
+            })?,
     };
 
-    store.get_space(&space_id).await?;
+    authorize_space_action(caller, store, oauth, &space_id, NsAction::Authorize).await?;
     Ok(space_id)
 }

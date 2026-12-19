@@ -15,7 +15,7 @@ use crate::error::AppError;
 use crate::models::SpaceSnapshot;
 
 pub use policies::PolicyUpsert;
-pub use spaces::validate_space_id;
+pub use spaces::{CreatedSpace, validate_space_id};
 
 const SPACES: &str = "spaces";
 const POLICIES: &str = "policies";
@@ -27,7 +27,7 @@ const SCHEMA_DDL: &str = "\
     DEFINE TABLE IF NOT EXISTS policies; \
     DEFINE TABLE IF NOT EXISTS users; \
     DEFINE TABLE IF NOT EXISTS entities; \
-    DEFINE INDEX IF NOT EXISTS policies_space ON policies FIELDS space_id; \
+    DEFINE INDEX IF NOT EXISTS policies_space_kind ON policies FIELDS space_id, kind; \
     DEFINE INDEX IF NOT EXISTS users_space ON users FIELDS space_id; \
     DEFINE INDEX IF NOT EXISTS entities_space ON entities FIELDS space_id, entity_type;";
 
@@ -115,7 +115,9 @@ impl Store {
 
         let mut res = self
             .db
-            .query("SELECT * FROM policies WHERE space_id = $space_id ORDER BY policy_id")
+            .query(
+                "SELECT * FROM policies WHERE space_id = $space_id AND kind = 'app' ORDER BY policy_id",
+            )
             .query("SELECT * FROM users WHERE space_id = $space_id ORDER BY user_id")
             .query(
                 "SELECT * FROM entities WHERE space_id = $space_id ORDER BY entity_type, entity_id",
@@ -223,12 +225,28 @@ mod tests {
         assert_eq!(store.list_entities("s", Some("A")).await.unwrap().len(), 1);
     }
 
+    use crate::models::PolicyKind;
+
+    fn allow_all_ns() -> [PolicyUpsert<'static>; 1] {
+        [PolicyUpsert {
+            policy_id: "ns-allow-all",
+            description: "allow all",
+            cedar_text: "permit(principal, action, resource);",
+        }]
+    }
+
     #[tokio::test]
     async fn list_queries_are_scoped_to_space_and_sorted() {
         let store = memory_store().await;
         for (space, id) in [("s1", "b"), ("s1", "a"), ("s2", "c")] {
             store
-                .upsert_policy(space, id, "", "permit(principal, action, resource);")
+                .upsert_policy(
+                    space,
+                    PolicyKind::App,
+                    id,
+                    "",
+                    "permit(principal, action, resource);",
+                )
                 .await
                 .unwrap();
             store
@@ -237,7 +255,7 @@ mod tests {
                 .unwrap();
         }
 
-        let policies = store.list_policies("s1").await.unwrap();
+        let policies = store.list_policies("s1", PolicyKind::App).await.unwrap();
         let ids: Vec<_> = policies.iter().map(|p| p.policy_id.as_str()).collect();
         assert_eq!(ids, ["a", "b"]);
 
@@ -245,21 +263,60 @@ mod tests {
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].attributes_json, "{}");
 
-        assert!(store.delete_policy("s1", "a").await.unwrap());
-        assert!(!store.delete_policy("s1", "a").await.unwrap());
+        assert!(
+            store
+                .delete_policy("s1", PolicyKind::App, "a")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .delete_policy("s1", PolicyKind::App, "a")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
-    async fn create_space_duplicate_returns_already_exists() {
+    async fn create_space_requires_ns_policy_and_duplicate_returns_already_exists() {
         let store = memory_store().await;
+        let empty_err = store
+            .create_space("empty-space", "Empty", "", &[], &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(empty_err, AppError::InvalidArgument(_)));
+
+        let app = [PolicyUpsert {
+            policy_id: "app-p1",
+            description: "app rule",
+            cedar_text: "permit(principal, action, resource);",
+        }];
         let created = store
-            .create_space("dup-space", "Dup Space", "first")
+            .create_space("dup-space", "Dup Space", "first", &allow_all_ns(), &app)
             .await
             .unwrap();
-        assert_eq!(created.space_id, "dup-space");
+        assert_eq!(created.space.space_id, "dup-space");
+        assert_eq!(created.ns_policies.len(), 1);
+        assert_eq!(created.app_policies.len(), 1);
+        assert_eq!(
+            store
+                .get_policy("dup-space", PolicyKind::Namespace, "ns-allow-all")
+                .await
+                .unwrap()
+                .kind,
+            "namespace"
+        );
+        assert_eq!(
+            store
+                .get_policy("dup-space", PolicyKind::App, "app-p1")
+                .await
+                .unwrap()
+                .kind,
+            "app"
+        );
 
         let err = store
-            .create_space("dup-space", "Dup Space", "second")
+            .create_space("dup-space", "Dup Space", "second", &allow_all_ns(), &[])
             .await
             .unwrap_err();
         assert!(
@@ -271,12 +328,24 @@ mod tests {
     #[tokio::test]
     async fn delete_space_cascades_atomically() {
         let store = memory_store().await;
-        store.create_space("s1", "Space 1", "").await.unwrap();
-        store.create_space("s2", "Space 2", "").await.unwrap();
+        store
+            .create_space("s1", "Space 1", "", &allow_all_ns(), &[])
+            .await
+            .unwrap();
+        store
+            .create_space("s2", "Space 2", "", &allow_all_ns(), &[])
+            .await
+            .unwrap();
 
         for space in ["s1", "s2"] {
             store
-                .upsert_policy(space, "p1", "", "permit(principal, action, resource);")
+                .upsert_policy(
+                    space,
+                    PolicyKind::App,
+                    "p1",
+                    "",
+                    "permit(principal, action, resource);",
+                )
                 .await
                 .unwrap();
             store
@@ -291,25 +360,96 @@ mod tests {
 
         assert!(store.delete_space("s1").await.unwrap());
         assert!(!store.delete_space("s1").await.unwrap());
-        assert!(store.list_policies("s1").await.unwrap().is_empty());
+        assert!(
+            store
+                .list_policies("s1", PolicyKind::App)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_policies("s1", PolicyKind::Namespace)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(store.list_users("s1").await.unwrap().is_empty());
         assert!(store.list_entities("s1", None).await.unwrap().is_empty());
 
         // Sibling space remains untouched.
         assert!(store.get_space("s2").await.is_ok());
-        assert_eq!(store.list_policies("s2").await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_policies("s2", PolicyKind::App)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_policies("s2", PolicyKind::Namespace)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(store.list_users("s2").await.unwrap().len(), 1);
         assert_eq!(store.list_entities("s2", None).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn upload_policy_set_replaces_and_merges_atomically() {
+    async fn policy_kinds_are_isolated_for_crud_and_replace_existing() {
         let store = memory_store().await;
-        store.create_space("s1", "Space 1", "").await.unwrap();
+        store
+            .create_space("s1", "Space 1", "", &allow_all_ns(), &[])
+            .await
+            .unwrap();
+
+        // Same policy_id can exist in both kinds independently.
+        store
+            .upsert_policy(
+                "s1",
+                PolicyKind::App,
+                "shared-id",
+                "app version",
+                "permit(principal, action, resource);",
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_policy(
+                "s1",
+                PolicyKind::Namespace,
+                "shared-id",
+                "ns version",
+                "permit(principal, action, resource);",
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store
+                .get_policy("s1", PolicyKind::App, "shared-id")
+                .await
+                .unwrap()
+                .description,
+            "app version"
+        );
+        assert_eq!(
+            store
+                .get_policy("s1", PolicyKind::Namespace, "shared-id")
+                .await
+                .unwrap()
+                .description,
+            "ns version"
+        );
 
         let initial = store
             .upload_policy_set(
                 "s1",
+                PolicyKind::App,
                 &[
                     PolicyUpsert {
                         policy_id: "p1",
@@ -328,14 +468,11 @@ mod tests {
             .unwrap();
         assert_eq!(initial.len(), 2);
 
-        // Verify composite RecordId lookup matches type::record('policies', [$space_id, $policy_id]).
-        let fetched = store.get_policy("s1", "p1").await.unwrap();
-        assert_eq!(fetched.description, "first");
-
-        // Merge update without replace_existing keeps p1 and adds p3.
+        // Merge update without replace_existing keeps p1, p2, shared-id and adds p3.
         store
             .upload_policy_set(
                 "s1",
+                PolicyKind::App,
                 &[PolicyUpsert {
                     policy_id: "p3",
                     description: "third",
@@ -346,18 +483,19 @@ mod tests {
             .await
             .unwrap();
         let merged: Vec<_> = store
-            .list_policies("s1")
+            .list_policies("s1", PolicyKind::App)
             .await
             .unwrap()
             .into_iter()
             .map(|p| p.policy_id)
             .collect();
-        assert_eq!(merged, ["p1", "p2", "p3"]);
+        assert_eq!(merged, ["p1", "p2", "p3", "shared-id"]);
 
-        // Replace existing swaps all policies for p4 only.
+        // Replace existing on App swaps only App policies; Namespace policies stay untouched.
         store
             .upload_policy_set(
                 "s1",
+                PolicyKind::App,
                 &[PolicyUpsert {
                     policy_id: "p4",
                     description: "fourth",
@@ -368,33 +506,86 @@ mod tests {
             .await
             .unwrap();
         let replaced: Vec<_> = store
-            .list_policies("s1")
+            .list_policies("s1", PolicyKind::App)
             .await
             .unwrap()
             .into_iter()
             .map(|p| p.policy_id)
             .collect();
         assert_eq!(replaced, ["p4"]);
+        let ns_ids: Vec<_> = store
+            .list_policies("s1", PolicyKind::Namespace)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.policy_id)
+            .collect();
+        assert_eq!(ns_ids, ["ns-allow-all", "shared-id"]);
 
-        // Empty replacement clears the space's policies.
-        let cleared = store.upload_policy_set("s1", &[], true).await.unwrap();
+        // Empty replacement clears only the App policies.
+        let cleared = store
+            .upload_policy_set("s1", PolicyKind::App, &[], true)
+            .await
+            .unwrap();
         assert!(cleared.is_empty());
-        assert!(store.list_policies("s1").await.unwrap().is_empty());
+        assert!(
+            store
+                .list_policies("s1", PolicyKind::App)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .list_policies("s1", PolicyKind::Namespace)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]
-    async fn load_space_snapshot_returns_sorted_space_data() {
+    async fn load_space_snapshot_returns_only_app_policies_sorted() {
         let store = memory_store().await;
         store
-            .upsert_policy("s1", "p-b", "", "permit(principal, action, resource);")
+            .upsert_policy(
+                "s1",
+                PolicyKind::App,
+                "p-b",
+                "",
+                "permit(principal, action, resource);",
+            )
             .await
             .unwrap();
         store
-            .upsert_policy("s1", "p-a", "", "permit(principal, action, resource);")
+            .upsert_policy(
+                "s1",
+                PolicyKind::App,
+                "p-a",
+                "",
+                "permit(principal, action, resource);",
+            )
             .await
             .unwrap();
         store
-            .upsert_policy("s2", "p-other", "", "permit(principal, action, resource);")
+            .upsert_policy(
+                "s1",
+                PolicyKind::Namespace,
+                "ns-secret",
+                "",
+                "permit(principal, action, resource);",
+            )
+            .await
+            .unwrap();
+        store
+            .upsert_policy(
+                "s2",
+                PolicyKind::App,
+                "p-other",
+                "",
+                "permit(principal, action, resource);",
+            )
             .await
             .unwrap();
 
@@ -447,12 +638,19 @@ mod tests {
             let store = Store::connect(&cfg).await.unwrap();
             store.health().await.unwrap();
             store
-                .create_space("persisted", "Persisted Space", "saved on disk")
+                .create_space(
+                    "persisted",
+                    "Persisted Space",
+                    "saved on disk",
+                    &allow_all_ns(),
+                    &[],
+                )
                 .await
                 .unwrap();
             store
                 .upsert_policy(
                     "persisted",
+                    PolicyKind::App,
                     "allow-all",
                     "persist check",
                     "permit(principal, action, resource);",
@@ -465,9 +663,17 @@ mod tests {
         let reopened = Store::connect(&cfg).await.unwrap();
         reopened.health().await.unwrap();
         let space = reopened.get_space("persisted").await.unwrap();
-        let policy = reopened.get_policy("persisted", "allow-all").await.unwrap();
+        let policy = reopened
+            .get_policy("persisted", PolicyKind::App, "allow-all")
+            .await
+            .unwrap();
+        let ns_policy = reopened
+            .get_policy("persisted", PolicyKind::Namespace, "ns-allow-all")
+            .await
+            .unwrap();
         assert_eq!(space.name, "Persisted Space");
         assert_eq!(policy.description, "persist check");
+        assert_eq!(ns_policy.kind, "namespace");
         reopened.shutdown().await.unwrap();
     }
 }

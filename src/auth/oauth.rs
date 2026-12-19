@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::RwLock;
 
+use crate::cedar::{GovernancePrincipal, project_jwt_claims};
 use crate::config::OAuthConfig;
 use crate::error::AppError;
 
@@ -33,8 +34,8 @@ pub struct OAuthClaims {
     pub groups: Vec<String>,
     #[serde(default)]
     pub roles: Vec<String>,
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, Value>,
+    #[serde(default)]
+    pub raw_claims: serde_json::Map<String, Value>,
 }
 
 #[derive(Clone)]
@@ -82,27 +83,16 @@ impl OAuthValidator {
         (!space.is_empty()).then_some(space)
     }
 
-    /// Returns `true` if the validated JWT is permitted to govern or evaluate against `space_id`:
-    /// - Holds the configured `admin_role`, OR
-    /// - Lists `space_id` in `groups_claim` (respecting `space_group_prefix`), OR
-    /// - Matches `space_claim` exactly.
-    pub fn can_access_space(&self, claims: &OAuthClaims, space_id: &str) -> bool {
-        if self.is_admin(claims) {
-            return true;
-        }
-        if claims
-            .groups
-            .iter()
-            .filter_map(|g| self.extract_group_space(g))
-            .any(|s| s == space_id)
-        {
-            return true;
-        }
-        claims.space_id.as_deref() == Some(space_id)
+    /// Projects a validated JWT into a Cedar governance principal, if it carries a non-empty `sub`.
+    pub fn governance_principal(&self, claims: &OAuthClaims) -> Option<GovernancePrincipal> {
+        project_jwt_claims(claims).into_governance_principal()
     }
 
     /// Infers an unambiguous single `space_id` from JWT claims when the request omits it.
     /// Returns `None` if zero or multiple distinct spaces are present.
+    ///
+    /// Note: this only resolves which space is targeted; authorization is always decided by
+    /// the space's `ns-policy` (or platform `admin_role`).
     pub fn infer_single_space(&self, claims: &OAuthClaims) -> Option<String> {
         if let Some(space_id) = claims.space_id.as_deref().filter(|s| !s.trim().is_empty()) {
             return Some(space_id.to_string());
@@ -167,13 +157,32 @@ impl OAuthValidator {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let mut parsed: OAuthClaims = serde_json::from_value(claims)
-            .map_err(|e| AppError::unauthenticated(format!("Failed to parse JWT claims: {e}")))?;
-        parsed.roles = configured_roles;
-        parsed.groups = configured_groups;
-        parsed.space_id = configured_space_id;
+        let raw_claims = claims
+            .as_object()
+            .cloned()
+            .ok_or_else(|| AppError::unauthenticated("JWT claims payload must be a JSON object"))?;
 
-        Ok(parsed)
+        let sub = raw_claims
+            .get("sub")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let iss = raw_claims
+            .get("iss")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let aud = raw_claims.get("aud").cloned();
+        let exp = raw_claims.get("exp").and_then(Value::as_u64);
+
+        Ok(OAuthClaims {
+            sub,
+            iss,
+            aud,
+            exp,
+            space_id: configured_space_id,
+            groups: configured_groups,
+            roles: configured_roles,
+            raw_claims,
+        })
     }
 
     async fn resolve_decoding_key(
@@ -317,11 +326,41 @@ mod tests {
 
         let claims = validator.validate_jwt(&token).await.expect("valid jwt");
         assert!(!validator.is_admin(&claims));
-        assert!(validator.can_access_space(&claims, "orders-app"));
-        assert!(validator.can_access_space(&claims, "billing-app"));
-        assert!(!validator.can_access_space(&claims, "orders"));
-        assert!(!validator.can_access_space(&claims, "hr-app"));
+        assert_eq!(claims.groups, vec!["orders-app", "billing-app"]);
+        assert_eq!(claims.roles, vec!["operator"]);
         assert_eq!(validator.infer_single_space(&claims), None);
+        assert!(validator.governance_principal(&claims).is_some());
+    }
+
+    #[tokio::test]
+    async fn validate_jwt_preserves_raw_claims_and_handles_non_array_unconfigured_roles() {
+        let secret = "unit-test-hmac-secret-raw";
+        let validator = OAuthValidator::new(OAuthConfig {
+            enabled: true,
+            roles_claim: "realm_access.roles".to_string(),
+            secret_or_public_key: Some(secret.to_string()),
+            ..OAuthConfig::default()
+        });
+
+        let token = encode(
+            &Header::default(),
+            &json!({
+                "sub": "carol",
+                "exp": 2_000_000_000u64,
+                "roles": "not-an-array",
+                "department": "auditing",
+                "realm_access": { "roles": ["reader"] }
+            }),
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .expect("jwt encode");
+
+        let claims = validator.validate_jwt(&token).await.expect("valid jwt");
+        assert_eq!(claims.roles, vec!["reader"]);
+        assert_eq!(
+            claims.raw_claims.get("department").and_then(Value::as_str),
+            Some("auditing")
+        );
     }
 
     #[tokio::test]
@@ -355,8 +394,6 @@ mod tests {
             .expect("valid jwt");
         // Untrusted top-level "roles" is ignored because roles_claim is "realm_access.roles".
         assert!(!validator.is_admin(&claims));
-        assert!(validator.can_access_space(&claims, "orders-app"));
-        assert!(!validator.can_access_space(&claims, "everyone"));
         assert_eq!(
             validator.infer_single_space(&claims),
             Some("orders-app".to_string())
@@ -378,6 +415,5 @@ mod tests {
             .await
             .expect("valid admin jwt");
         assert!(validator.is_admin(&admin_claims));
-        assert!(validator.can_access_space(&admin_claims, "any-space"));
     }
 }

@@ -18,10 +18,11 @@ use rrm::config::{OAuthConfig, SurrealDbConfig};
 use rrm::grpc::{AuthzenGrpcService, RrmService};
 use rrm::pb::{
     AuthDecision, AuthorizeRequest, CedarEntityRecord, CreateSpaceRequest, DeletePolicyRequest,
-    DeleteSpaceRequest, DeleteUserRequest, EntityUidMsg, GetPolicyRequest, GetUserRequest,
-    ListEntitiesRequest, ListPoliciesRequest, ListSpacesRequest, ListUsersRequest, PolicyInput,
-    UploadPolicySetRequest, UpsertEntityRequest, UpsertPolicyRequest, UpsertUserRequest,
-    admin_service_client::AdminServiceClient, admin_service_server::AdminServiceServer,
+    DeleteSpaceRequest, DeleteUserRequest, EntityUidMsg, EvaluateJwtRequest, GetPolicyRequest,
+    GetUserRequest, ListEntitiesRequest, ListPoliciesRequest, ListSpacesRequest, ListUsersRequest,
+    PolicyInput, PolicyKind, UploadPolicySetRequest, UpsertEntityRequest, UpsertPolicyRequest,
+    UpsertUserRequest, admin_service_client::AdminServiceClient,
+    admin_service_server::AdminServiceServer,
     authorization_service_client::AuthorizationServiceClient,
     authorization_service_server::AuthorizationServiceServer,
     entity_service_client::EntityServiceClient, entity_service_server::EntityServiceServer,
@@ -254,6 +255,14 @@ async fn grpc_reflection_v1_and_v1alpha_work_without_authentication() {
     }
 }
 
+fn ns_group_policy(group: &str) -> Vec<PolicyInput> {
+    vec![PolicyInput {
+        policy_id: "ns-group-admin".to_string(),
+        description: format!("Permit group '{group}' on namespace"),
+        cedar_text: format!(r#"permit(principal in Group::"{group}", action, resource);"#),
+    }]
+}
+
 #[tokio::test]
 async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
     let (_addr, channel) = start_test_server(test_oauth_config()).await;
@@ -291,6 +300,8 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
             space_id: "orders-app".to_string(),
             name: "Orders Service".to_string(),
             description: "Order management app".to_string(),
+            ns_policies: ns_group_policy("orders-app"),
+            app_policies: vec![],
         }))
         .await
         .expect_err("unauthenticated create_space should fail");
@@ -319,6 +330,8 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
             space_id: "orders-app".to_string(),
             name: "Orders Service".to_string(),
             description: "Order management app".to_string(),
+            ns_policies: ns_group_policy("orders-app"),
+            app_policies: vec![],
         }))
         .await
         .expect("admin Basic Auth should create orders-app space")
@@ -334,6 +347,8 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
                 space_id: "hr-app".to_string(),
                 name: "HR Service".to_string(),
                 description: "Human resources app".to_string(),
+                ns_policies: ns_group_policy("hr-app"),
+                app_policies: vec![],
             },
             &oauth_admin_jwt,
         ))
@@ -354,6 +369,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
     let enum_err = policy_client
         .list_policies(Request::new(ListPoliciesRequest {
             space_id: "does-not-exist".to_string(),
+            kind: PolicyKind::App as i32,
         }))
         .await
         .expect_err("unauthenticated request should fail before store lookup");
@@ -367,6 +383,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
                 policy_id: "unauthorized-policy".to_string(),
                 description: "Should fail".to_string(),
                 cedar_text: "permit(principal, action, resource);".to_string(),
+                kind: PolicyKind::App as i32,
             },
             &hr_jwt,
         ))
@@ -382,6 +399,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
                 policy_id: "broken-policy".to_string(),
                 description: "Broken Cedar syntax".to_string(),
                 cedar_text: "permit(principal == , action, resource);".to_string(),
+                kind: PolicyKind::App as i32,
             },
             &orders_jwt,
         ))
@@ -395,6 +413,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
             UploadPolicySetRequest {
                 space_id: "orders-app".to_string(),
                 replace_existing: true,
+                kind: PolicyKind::App as i32,
                 policies: vec![
                     PolicyInput {
                         policy_id: "managers-approve-dept-orders".to_string(),
@@ -453,6 +472,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
         .list_policies(with_bearer(
             ListPoliciesRequest {
                 space_id: "orders-app".to_string(),
+                kind: PolicyKind::App as i32,
             },
             &orders_jwt,
         ))
@@ -467,6 +487,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
             GetPolicyRequest {
                 space_id: "orders-app".to_string(),
                 policy_id: "owners-view-own-orders".to_string(),
+                kind: PolicyKind::App as i32,
             },
             &orders_jwt,
         ))
@@ -765,6 +786,7 @@ async fn full_multi_tenant_cedar_and_surrealdb_grpc_workflow() {
             DeletePolicyRequest {
                 space_id: "orders-app".to_string(),
                 policy_id: "owners-view-own-orders".to_string(),
+                kind: PolicyKind::App as i32,
             },
             &orders_jwt,
         ))
@@ -811,6 +833,8 @@ async fn oauth_group_prefix_enforced_and_disabled_oauth_allows_only_basic_auth()
             space_id: "orders-app".to_string(),
             name: "Orders".to_string(),
             description: String::new(),
+            ns_policies: ns_group_policy("/rrm/orders-app"),
+            app_policies: vec![],
         }))
         .await
         .expect("create_space");
@@ -834,21 +858,23 @@ async fn oauth_group_prefix_enforced_and_disabled_oauth_allows_only_basic_auth()
         .list_policies(with_bearer(
             ListPoliciesRequest {
                 space_id: "orders-app".to_string(),
+                kind: PolicyKind::App as i32,
             },
             &prefixed_jwt,
         ))
         .await
-        .expect("prefixed group should grant space access");
+        .expect("prefixed group should match ns-policy");
 
     let err = policy_client
         .list_policies(with_bearer(
             ListPoliciesRequest {
                 space_id: "orders-app".to_string(),
+                kind: PolicyKind::App as i32,
             },
             &unprefixed_jwt,
         ))
         .await
-        .expect_err("unprefixed group must be rejected when prefix is configured");
+        .expect_err("unprefixed group must not match raw Group::\"/rrm/orders-app\"");
     assert_eq!(err.code(), tonic::Code::PermissionDenied);
 
     // 2. Server with OAuth disabled -> Bearer rejected, Admin Basic Auth succeeds
@@ -861,6 +887,8 @@ async fn oauth_group_prefix_enforced_and_disabled_oauth_allows_only_basic_auth()
             space_id: "local-space".to_string(),
             name: "Local".to_string(),
             description: String::new(),
+            ns_policies: ns_group_policy("local-space"),
+            app_policies: vec![],
         }))
         .await
         .expect("admin Basic Auth works without OAuth");
@@ -869,6 +897,7 @@ async fn oauth_group_prefix_enforced_and_disabled_oauth_allows_only_basic_auth()
         .list_policies(with_bearer(
             ListPoliciesRequest {
                 space_id: "local-space".to_string(),
+                kind: PolicyKind::App as i32,
             },
             &prefixed_jwt,
         ))
@@ -879,7 +908,454 @@ async fn oauth_group_prefix_enforced_and_disabled_oauth_allows_only_basic_auth()
     policy2
         .list_policies(with_admin_basic(ListPoliciesRequest {
             space_id: "local-space".to_string(),
+            kind: PolicyKind::App as i32,
         }))
         .await
         .expect("Admin Basic Auth works on space services when OAuth is disabled");
+}
+
+#[tokio::test]
+async fn ns_policy_governance_and_jwt_eval_end_to_end() {
+    let (_addr, channel) = start_test_server(test_oauth_config()).await;
+    let mut admin_client = AdminServiceClient::new(channel.clone());
+    let mut policy_client = PolicyServiceClient::new(channel.clone());
+    let mut entity_client = EntityServiceClient::new(channel.clone());
+    let mut authz_client = AuthorizationServiceClient::new(channel);
+
+    let oauth_admin_jwt = mint_jwt(&json!({
+        "sub": "platform-admin",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-grpc",
+        "exp": 2_000_000_000u64,
+        "roles": ["rrm-admin"]
+    }));
+    let app_admin_jwt = mint_jwt(&json!({
+        "sub": "alice",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-grpc",
+        "exp": 2_000_000_000u64,
+        "groups": ["orders-admins"],
+        "score": 4.2,
+        "nullable": null
+    }));
+    let pep_jwt = mint_jwt(&json!({
+        "sub": "orders-gateway",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-grpc",
+        "exp": 2_000_000_000u64,
+        "roles": ["orders-pep"]
+    }));
+    let auditor_jwt = mint_jwt(&json!({
+        "sub": "carol",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-grpc",
+        "exp": 2_000_000_000u64,
+        "department": "auditing"
+    }));
+    let outsider_jwt = mint_jwt(&json!({
+        "sub": "outsider",
+        "iss": "https://idp.example.com",
+        "aud": "rrm-grpc",
+        "exp": 2_000_000_000u64,
+        "groups": ["other-team"]
+    }));
+
+    // 1. Non-admin CreateSpace -> PermissionDenied; Admin CreateSpace without ns_policies -> InvalidArgument
+    let non_admin_create = admin_client
+        .create_space(with_bearer(
+            CreateSpaceRequest {
+                space_id: "orders-app".to_string(),
+                name: "Orders".to_string(),
+                description: String::new(),
+                ns_policies: ns_group_policy("orders-admins"),
+                app_policies: vec![],
+            },
+            &app_admin_jwt,
+        ))
+        .await
+        .expect_err("non-admin must not create spaces");
+    assert_eq!(non_admin_create.code(), tonic::Code::PermissionDenied);
+
+    let missing_ns = admin_client
+        .create_space(with_admin_basic(CreateSpaceRequest {
+            space_id: "orders-app".to_string(),
+            name: "Orders".to_string(),
+            description: String::new(),
+            ns_policies: vec![],
+            app_policies: vec![],
+        }))
+        .await
+        .expect_err("create_space without ns_policies must fail");
+    assert_eq!(missing_ns.code(), tonic::Code::InvalidArgument);
+
+    // 2. Admin creates orders-app with ns_policies + initial app_policy (using identical id "shared-id")
+    let created = admin_client
+        .create_space(with_admin_basic(CreateSpaceRequest {
+            space_id: "orders-app".to_string(),
+            name: "Orders".to_string(),
+            description: "Orders service".to_string(),
+            ns_policies: vec![
+                PolicyInput {
+                    policy_id: "shared-id".to_string(),
+                    description: "App admins manage everything".to_string(),
+                    cedar_text: r#"permit(principal in Group::"orders-admins", action, resource);"#
+                        .to_string(),
+                },
+                PolicyInput {
+                    policy_id: "pep-authorize".to_string(),
+                    description: "PEP calls Authorize only".to_string(),
+                    cedar_text: r#"permit(principal in Role::"orders-pep", action == Action::"Authorize", resource);"#
+                        .to_string(),
+                },
+                PolicyInput {
+                    policy_id: "auditor-read-app".to_string(),
+                    description: "Auditors read app policies via custom JWT claim".to_string(),
+                    cedar_text: r#"permit(principal, action == Action::"ReadAppPolicy", resource) when { principal.department == "auditing" };"#
+                        .to_string(),
+                },
+            ],
+            app_policies: vec![PolicyInput {
+                policy_id: "shared-id".to_string(),
+                description: "Allow read on Order".to_string(),
+                cedar_text: r#"permit(principal, action == Action::"read", resource is Order);"#
+                    .to_string(),
+            }],
+        }))
+        .await
+        .expect("admin create_space should succeed")
+        .into_inner();
+    assert_eq!(created.ns_policies.len(), 3);
+    assert_eq!(created.app_policies.len(), 1);
+
+    // 3. PolicyKind::Unspecified is rejected with InvalidArgument
+    let unspecified_err = policy_client
+        .list_policies(with_bearer(
+            ListPoliciesRequest {
+                space_id: "orders-app".to_string(),
+                kind: PolicyKind::Unspecified as i32,
+            },
+            &app_admin_jwt,
+        ))
+        .await
+        .expect_err("unspecified policy kind must fail");
+    assert_eq!(unspecified_err.code(), tonic::Code::InvalidArgument);
+
+    // 4. App-admin manages app policies, ns policies, entities, and calls Authorize
+    policy_client
+        .upsert_policy(with_bearer(
+            UpsertPolicyRequest {
+                space_id: "orders-app".to_string(),
+                policy_id: "extra-app-rule".to_string(),
+                description: "Extra".to_string(),
+                cedar_text: r#"permit(principal, action == Action::"view", resource is Order);"#
+                    .to_string(),
+                kind: PolicyKind::App as i32,
+            },
+            &app_admin_jwt,
+        ))
+        .await
+        .expect("app-admin can add APP policy");
+
+    entity_client
+        .upsert_user(with_bearer(
+            UpsertUserRequest {
+                space_id: "orders-app".to_string(),
+                user_id: "u1".to_string(),
+                email: "u1@example.com".to_string(),
+                roles: vec![],
+                groups: vec![],
+                attributes_json: "{}".to_string(),
+            },
+            &app_admin_jwt,
+        ))
+        .await
+        .expect("app-admin can upsert user");
+
+    let admin_denied = admin_client
+        .delete_space(with_bearer(
+            DeleteSpaceRequest {
+                space_id: "orders-app".to_string(),
+            },
+            &app_admin_jwt,
+        ))
+        .await
+        .expect_err("app-admin cannot call AdminService");
+    assert_eq!(admin_denied.code(), tonic::Code::PermissionDenied);
+
+    // 5. PEP JWT: Authorize works (and only APP policies appear in determining_policies); others denied
+    let pep_authz = authz_client
+        .authorize(with_bearer(
+            AuthorizeRequest {
+                space_id: "orders-app".to_string(),
+                principal: Some(EntityUidMsg {
+                    entity_type: "User".to_string(),
+                    entity_id: "u1".to_string(),
+                }),
+                action: Some(EntityUidMsg {
+                    entity_type: "Action".to_string(),
+                    entity_id: "read".to_string(),
+                }),
+                resource: Some(EntityUidMsg {
+                    entity_type: "Order".to_string(),
+                    entity_id: "ord-1".to_string(),
+                }),
+                context_json: "{}".to_string(),
+                additional_entities: vec![],
+            },
+            &pep_jwt,
+        ))
+        .await
+        .expect("PEP should be allowed to call Authorize")
+        .into_inner();
+    assert!(pep_authz.allowed);
+    assert_eq!(
+        pep_authz.determining_policies,
+        vec!["shared-id".to_string()]
+    );
+
+    for res in [
+        policy_client
+            .upsert_policy(with_bearer(
+                UpsertPolicyRequest {
+                    space_id: "orders-app".to_string(),
+                    policy_id: "x".to_string(),
+                    description: String::new(),
+                    cedar_text: "permit(principal, action, resource);".to_string(),
+                    kind: PolicyKind::App as i32,
+                },
+                &pep_jwt,
+            ))
+            .await
+            .map(|_| ()),
+        policy_client
+            .list_policies(with_bearer(
+                ListPoliciesRequest {
+                    space_id: "orders-app".to_string(),
+                    kind: PolicyKind::Namespace as i32,
+                },
+                &pep_jwt,
+            ))
+            .await
+            .map(|_| ()),
+        entity_client
+            .upsert_user(with_bearer(
+                UpsertUserRequest {
+                    space_id: "orders-app".to_string(),
+                    user_id: "u2".to_string(),
+                    email: String::new(),
+                    roles: vec![],
+                    groups: vec![],
+                    attributes_json: "{}".to_string(),
+                },
+                &pep_jwt,
+            ))
+            .await
+            .map(|_| ()),
+    ] {
+        assert_eq!(res.unwrap_err().code(), tonic::Code::PermissionDenied);
+    }
+
+    // 6. Auditor JWT (matched by auto-parsed custom claim `principal.department == "auditing"`)
+    let audit_list = policy_client
+        .list_policies(with_bearer(
+            ListPoliciesRequest {
+                space_id: "orders-app".to_string(),
+                kind: PolicyKind::App as i32,
+            },
+            &auditor_jwt,
+        ))
+        .await
+        .expect("auditor can read APP policies")
+        .into_inner()
+        .policies;
+    assert_eq!(audit_list.len(), 2);
+
+    let audit_write = policy_client
+        .upsert_policy(with_bearer(
+            UpsertPolicyRequest {
+                space_id: "orders-app".to_string(),
+                policy_id: "hack".to_string(),
+                description: String::new(),
+                cedar_text: "permit(principal, action, resource);".to_string(),
+                kind: PolicyKind::App as i32,
+            },
+            &auditor_jwt,
+        ))
+        .await
+        .expect_err("auditor must not write APP policies");
+    assert_eq!(audit_write.code(), tonic::Code::PermissionDenied);
+
+    // 7. Outsider JWT gets PermissionDenied for both existing and non-existent space (no enumeration)
+    for target in ["orders-app", "no-such-space"] {
+        let err = policy_client
+            .list_policies(with_bearer(
+                ListPoliciesRequest {
+                    space_id: target.to_string(),
+                    kind: PolicyKind::App as i32,
+                },
+                &outsider_jwt,
+            ))
+            .await
+            .expect_err("outsider must be denied");
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    // 8. Self-lockout protection for non-admin vs unrestricted Platform Admin (Basic + OAuth admin_role)
+    let lockout_replace = policy_client
+        .upload_policy_set(with_bearer(
+            UploadPolicySetRequest {
+                space_id: "orders-app".to_string(),
+                replace_existing: true,
+                kind: PolicyKind::Namespace as i32,
+                policies: vec![PolicyInput {
+                    policy_id: "nobody".to_string(),
+                    description: "Locks out caller".to_string(),
+                    cedar_text: r#"permit(principal in Group::"someone-else", action, resource);"#
+                        .to_string(),
+                }],
+            },
+            &app_admin_jwt,
+        ))
+        .await
+        .expect_err("non-admin self-lockout via upload_policy_set must fail");
+    assert_eq!(lockout_replace.code(), tonic::Code::FailedPrecondition);
+
+    let lockout_delete = policy_client
+        .delete_policy(with_bearer(
+            DeletePolicyRequest {
+                space_id: "orders-app".to_string(),
+                policy_id: "shared-id".to_string(),
+                kind: PolicyKind::Namespace as i32,
+            },
+            &app_admin_jwt,
+        ))
+        .await
+        .expect_err("non-admin self-lockout via delete_policy must fail");
+    assert_eq!(lockout_delete.code(), tonic::Code::FailedPrecondition);
+
+    // Configured OAuth rrm-admin bypasses ns-policy and lockout checks (even clearing all ns-policies)
+    policy_client
+        .upload_policy_set(with_bearer(
+            UploadPolicySetRequest {
+                space_id: "orders-app".to_string(),
+                replace_existing: true,
+                kind: PolicyKind::Namespace as i32,
+                policies: vec![],
+            },
+            &oauth_admin_jwt,
+        ))
+        .await
+        .expect("OAuth rrm-admin bypasses lockout check");
+
+    let denied_after_clear = policy_client
+        .list_policies(with_bearer(
+            ListPoliciesRequest {
+                space_id: "orders-app".to_string(),
+                kind: PolicyKind::App as i32,
+            },
+            &app_admin_jwt,
+        ))
+        .await
+        .expect_err("app-admin denied after admin clears ns-policies");
+    assert_eq!(denied_after_clear.code(), tonic::Code::PermissionDenied);
+
+    // Platform Basic Auth admin restores ns-policies
+    policy_client
+        .upload_policy_set(with_admin_basic(UploadPolicySetRequest {
+            space_id: "orders-app".to_string(),
+            replace_existing: true,
+            kind: PolicyKind::Namespace as i32,
+            policies: vec![PolicyInput {
+                policy_id: "restored-admin".to_string(),
+                description: "Restored".to_string(),
+                cedar_text: r#"permit(principal in Group::"orders-admins", action, resource);"#
+                    .to_string(),
+            }],
+        }))
+        .await
+        .expect("Basic Auth admin can always restore ns-policies");
+
+    // 9. gRPC EvaluateJwt: auto-parse Bearer header, skipped claims, live space eval, outsider redaction, dry-run
+    let self_eval = authz_client
+        .evaluate_jwt(with_bearer(
+            EvaluateJwtRequest {
+                space_id: "orders-app".to_string(),
+                jwt: String::new(),
+                ns_policies: vec![],
+            },
+            &app_admin_jwt,
+        ))
+        .await
+        .expect("EvaluateJwt should succeed for app-admin")
+        .into_inner();
+    assert_eq!(self_eval.caller_type, "oauth");
+    assert!(!self_eval.is_admin);
+    assert_eq!(self_eval.principal.unwrap().entity_id, "alice");
+    assert_eq!(self_eval.available_actions.len(), 7);
+    assert!(self_eval.action_evaluations.iter().all(|a| a.allowed));
+    assert!(
+        self_eval
+            .action_evaluations
+            .iter()
+            .all(|a| a.determining_policies == vec!["restored-admin".to_string()])
+    );
+    let skipped_names: Vec<_> = self_eval
+        .skipped_claims
+        .iter()
+        .map(|s| s.claim.as_str())
+        .collect();
+    assert!(skipped_names.contains(&"score"));
+    assert!(skipped_names.contains(&"nullable"));
+
+    let outsider_eval = authz_client
+        .evaluate_jwt(with_bearer(
+            EvaluateJwtRequest {
+                space_id: "orders-app".to_string(),
+                jwt: String::new(),
+                ns_policies: vec![],
+            },
+            &outsider_jwt,
+        ))
+        .await
+        .expect("EvaluateJwt should succeed for outsider")
+        .into_inner();
+    assert!(outsider_eval.action_evaluations.iter().all(|a| !a.allowed));
+    assert!(
+        outsider_eval
+            .action_evaluations
+            .iter()
+            .all(|a| a.determining_policies.is_empty())
+    );
+
+    let dry_run = authz_client
+        .evaluate_jwt(with_admin_basic(EvaluateJwtRequest {
+            space_id: "draft-space".to_string(),
+            jwt: auditor_jwt,
+            ns_policies: vec![PolicyInput {
+                policy_id: "draft-audit".to_string(),
+                description: "Draft".to_string(),
+                cedar_text: r#"permit(principal, action == Action::"ReadAppPolicy", resource) when { principal.department == "auditing" };"#
+                    .to_string(),
+            }],
+        }))
+        .await
+        .expect("EvaluateJwt dry-run should succeed")
+        .into_inner();
+    assert_eq!(dry_run.principal.unwrap().entity_id, "carol");
+    let read_app = dry_run
+        .action_evaluations
+        .iter()
+        .find(|a| a.action == "ReadAppPolicy")
+        .unwrap();
+    assert!(read_app.allowed);
+    assert_eq!(
+        read_app.determining_policies,
+        vec!["draft-audit".to_string()]
+    );
+    let write_app = dry_run
+        .action_evaluations
+        .iter()
+        .find(|a| a.action == "WriteAppPolicy")
+        .unwrap();
+    assert!(!write_app.allowed);
 }

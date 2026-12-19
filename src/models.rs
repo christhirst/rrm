@@ -15,9 +15,34 @@ pub struct SpaceRecord {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PolicyKind {
+    App,
+    Namespace,
+}
+
+impl PolicyKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Namespace => "namespace",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "app" => Some(Self::App),
+            "namespace" => Some(Self::Namespace),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
 pub struct StoredPolicy {
     pub space_id: String,
+    pub kind: String,
     pub policy_id: String,
     pub description: String,
     pub cedar_text: String,

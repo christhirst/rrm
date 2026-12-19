@@ -2,7 +2,9 @@ use axum::http::HeaderMap;
 
 use crate::auth::{
     AUTHORIZATION_HEADER, AuthenticatedCaller, SPACE_ID_HEADER, authenticate_authorization_header,
+    authorize_space_action,
 };
+use crate::cedar::NsAction;
 use crate::error::AppError;
 
 use super::HttpAppState;
@@ -31,7 +33,7 @@ pub(super) async fn authenticate_and_resolve_space(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let space_id = match caller {
+    let space_id = match &caller {
         AuthenticatedCaller::Admin => explicit_space
             .ok_or_else(|| {
                 AppError::invalid(
@@ -39,25 +41,23 @@ pub(super) async fn authenticate_and_resolve_space(
                 )
             })?
             .to_string(),
-        AuthenticatedCaller::OAuth(claims) => {
-            let sid = explicit_space
-                .map(str::to_owned)
-                .or_else(|| state.oauth_validator.infer_single_space(&claims))
-                .ok_or_else(|| {
-                    AppError::invalid(
-                        "Valid OAuth JWT, but no space_id identified in claims, path, payload, or header",
-                    )
-                })?;
-
-            if !state.oauth_validator.can_access_space(&claims, &sid) {
-                return Err(AppError::permission_denied(format!(
-                    "OAuth token is not authorized for space '{sid}'"
-                )));
-            }
-            sid
-        }
+        AuthenticatedCaller::OAuth(claims) => explicit_space
+            .map(str::to_owned)
+            .or_else(|| state.oauth_validator.infer_single_space(claims))
+            .ok_or_else(|| {
+                AppError::invalid(
+                    "Valid OAuth JWT, but no space_id identified in claims, path, payload, or header",
+                )
+            })?,
     };
 
-    state.store.get_space(&space_id).await?;
+    authorize_space_action(
+        caller,
+        &state.store,
+        &state.oauth_validator,
+        &space_id,
+        NsAction::Authorize,
+    )
+    .await?;
     Ok(space_id)
 }
